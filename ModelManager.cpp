@@ -4,8 +4,12 @@
 
 void ModelManager::Init(QspiStorage& storage)
 {
-    storage_ = &storage;
-    count_   = 0;
+    storage_    = &storage;
+    count_      = 0;
+    current_    = 0;
+    has_loaded_ = false;
+    loaded_sample_rate_ = 0.0f;
+    loaded_block_size_  = 0;
 
     uint16_t total = storage.EntryCount();
     for (uint16_t i = 0; i < total && count_ < kMaxModels; ++i)
@@ -29,18 +33,23 @@ bool ModelManager::Load(uint8_t i, AudioEngine& engine,
 {
     if (i >= count_ || !storage_) return false;
 
+    // Fast path: switching between presets that share the same model needs no
+    // QSPI re-parse, heap tear-down, or re-calibration.
+    if (has_loaded_ && i == current_ && engine.HasModel()
+        && sample_rate == loaded_sample_rate_ && block_size == loaded_block_size_)
+        return true;
+
     const NamDataEntry* e = entries_[i];
     const uint8_t* blob   = storage_->BlobPtr(e);
     if (!blob) return false;
 
     // Free the active model BEFORE allocating the new one so the new model's
-    // conv-history arena (~150 KB) is reused from the just-freed SRAM hole and
-    // keeps running from fast SRAM. Holding both live forces the new arena to
-    // spill into SDRAM (heap is ~342 KB, two arenas don't fit) and running the
-    // model from SDRAM is ~40% slower — it blew the 1.0 ms block deadline and
-    // tripped !OVERLOAD on hardware. The brief dry passthrough during the load
-    // (active_model_ -> null) is imperceptible on a manual preset switch. The
-    // SDRAM-spill heap (SdramHeap.cpp) remains as a no-fault safety net.
+    // conv-history arena is reused from the just-freed SRAM hole and keeps
+    // running from fast SRAM. Holding both live forces the new arena to spill
+    // into SDRAM and running the model from SDRAM is ~40% slower — it blew the
+    // 1.0 ms block deadline and tripped !OVERLOAD on hardware. The SDRAM-spill
+    // heap (SdramHeap.cpp) remains as a no-fault safety net.
+    has_loaded_ = false;
     engine.SwapModel(nullptr);
 
     std::unique_ptr<nam::DSP> model;
@@ -62,6 +71,9 @@ bool ModelManager::Load(uint8_t i, AudioEngine& engine,
     // above, so this returns an empty owner.
     engine.SwapModel(std::move(model));
 
-    current_ = i;
+    current_            = i;
+    has_loaded_         = true;
+    loaded_sample_rate_ = sample_rate;
+    loaded_block_size_  = block_size;
     return true;
 }

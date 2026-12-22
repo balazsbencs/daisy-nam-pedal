@@ -48,22 +48,39 @@ Slimmable JSON, or desktop parser path, while host builds retain their normal
 file and JSON overloads. Retire these guards when upstream provides an equivalent
 embedded boundary.
 
-### A2 construction without JSON
+### A2 construction without JSON and Cortex-M7 acceleration
 
 Affected files:
 
 - `NAM/wavenet/a2_fast.cpp`
 - `NAM/wavenet/a2_fast.h`
 
-The `.namb` loader already has a typed `WaveNetConfig`, so converting it back to
-JSON would restore an embedded dependency that the binary format removes. The
-patch adds `create_a2_fast_config(int channels)` after the binary loader has
-validated the complete A2 shape. Only three-channel A2 nano and eight-channel A2
-standard models are accepted.
+The `.namb` loader already has a typed `WaveNetConfig` (and zero-allocation binary
+matcher), so converting it back to JSON would restore an embedded dependency that
+the binary format removes. The patch adds `create_a2_fast_config(int channels)`
+and `create_a2_fast_dsp(int channels, const float* weights, size_t weight_count, double sampleRate)`
+for zero-copy weight loading from memory-mapped flash. Both three-channel A2 nano
+and eight-channel A2 standard models are accepted (unless `NAM_A2_NANO_ONLY` is set).
 
-During an update, verify that this factory creates the same optimized model as
-the JSON factory and accepts only the compiled channel counts. Retire it when
-upstream exposes a typed A2 factory or the firmware stops using A2 specialization.
+For STM32H750 Cortex-M7 realtime performance:
+- Compact circular + tail-mirror ring buffers (`NAM_A2_RING_MODE == 2`) reduce the
+  history arena by ~34% versus power-of-2 sizing (~102 KB for A2 nano, ~136 KB for
+  int16 A2 standard).
+- Hot inference kernels run from zero-wait-state 480 MHz ITCM (`.itcmram_text`)
+  and hot weights/working buffers/small-layer histories use a 64 KB DTCM pool
+  (`.dtcmram_bss`).
+- Full eight-channel A2 (`Channels == 8`) exceeds Cortex-M7's single-issue FP32
+  FPU ceiling (562.2 MMAC/s > 480 MMAC/s at 48 kHz), so when `NAM_ENABLE_A2_INT16`
+  is enabled it uses an ARMv7E-M `SMLAD` int16 SIMD engine (2 MACs/cycle =
+  960 MMAC/s) with load-time per-layer range calibration, overflow-safe
+  power-of-2 weight quantization, and hand-scheduled 4-frame × 2-output Thumb-2
+  kernels.
+
+During an update, verify that the direct factory creates the same optimized model
+as the JSON factory, test block-size invariance (1, 7, 48), and verify both A2
+nano FP32 equivalence and A2 standard int16 SNR/ESR against the generic WaveNet.
+Retire these patches when upstream exposes equivalent zero-copy and Cortex-M7
+DSP support.
 
 ## nam-binary-loader
 
@@ -82,24 +99,28 @@ blob. The patch guards the filesystem-path overload and its headers with
 configurations during updates. Retire the guards when upstream separates these
 APIs equivalently.
 
-### Strict A2 recognition
+### Strict A2 recognition and zero-copy loading
 
-Affected file: `namb/get_dsp_namb.cpp`
+Affected files: `namb/get_dsp_namb.cpp`, `namb/namb_format.h`
 
-With `NAM_ENABLE_A2_FAST`, the loader checks the parsed WaveNet configuration's
-complete A2 signature: dimensions, three/eight channel count, bottleneck, head,
-groups, 1x1 layers, kernels, dilations, LeakyReLU slopes, gating, and inactive
-FiLM blocks. Inactive FiLM blocks are judged by `active == false`; irrelevant
-serialized fields such as `shift == true` must not reject an inactive block.
+With `NAM_ENABLE_A2_FAST`, `get_dsp_namb` first runs a zero-allocation binary
+matcher (`try_match_a2_wavenet_binary`) on the WaveNet model block, validating
+the complete A2 signature: dimensions, three/eight channel count, bottleneck,
+head, groups, 1x1 layers, kernels, dilations, LeakyReLU slopes, gating, and
+inactive FiLM blocks (`active == false`, ignoring serialized `shift`). On match
+it constructs the DSP directly via `create_a2_fast_dsp` from the memory-mapped
+`const float*` weights pointer without heap-allocating `WaveNetConfig` vectors or
+copying weights (up to 48 KB for A2 standard) into a temporary `std::vector<float>`.
+Any signature mismatch falls back to the generic WaveNet parser.
 
-A complete match selects `create_a2_fast_config(3)` or
-`create_a2_fast_config(8)`. Any meaningful mismatch falls back to the generic
-WaveNet path, preventing a merely similar architecture from being misclassified.
+`namb_format.h` replaces the bit-by-bit CRC32 loop with a 16-entry nibble table
+(~4x faster verification on load), and header validation accounts for `nam2namb`'s
+0–3 byte alignment padding between `model_block_size` and `weights_offset`.
 
-During updates, verify known A2 nano/standard models select the fast path and a
-signature mismatch remains generic. Compare fast and generic output before
-changing detector rules. Retire the detector when upstream binary loading gains
-equivalent strict dispatch.
+During updates, verify known A2 nano/standard `.namb` models select the fast path,
+existing `data/*.namb` files with padded `model_block_size` load cleanly, and a
+signature mismatch falls back to generic WaveNet. Retire when upstream binary
+loading gains equivalent zero-copy strict dispatch.
 
 ### Host model-type diagnostic
 
@@ -130,13 +151,24 @@ firmware nor planned code requires it.
 
 Patch: `patches/submodules/libDaisy.patch`
 
-Affected file: `core/STM32H750IB_qspi.lds`
+Affected files:
 
-The QSPI linker script kept only `.ARM.extab` but discarded the
-compiler-generated `.ARM.extab.*` variants, dropping exception-unwinding tables
-for QSPI-resident code. The patch widens the glob to `.ARM.extab*` so all extab
-sections are retained. Retire this patch when upstream's QSPI linker script keeps
-the wildcard variants itself.
+- `core/STM32H750IB_qspi.lds`
+- `core/startup_stm32h750xx.c`
+
+1. The QSPI linker script kept only `.ARM.extab` but discarded the
+   compiler-generated `.ARM.extab.*` variants, dropping exception-unwinding
+   tables for QSPI-resident code. The patch widens the glob to `.ARM.extab*`.
+2. Adds `.itcmram_text` (placed in `ITCMRAM` with a 32-byte null-pointer guard
+   at `0x00000000`, loaded from `QSPIFLASH`), discards unreachable
+   `.ARM.exidx.itcmram_text*` / `.ARM.extab.itcmram_text*` unwind entries (whose
+   `R_ARM_PREL31` offsets cannot span `0x900xxxxx -> 0x00000020`), and copies
+   `_siitcm_text -> _sitcm_text.._eitcm_text` in `Reset_Handler()` with
+   `dsb`/`isb` barriers so hot NAM DSP code executes at 480 MHz with zero wait
+   states instead of fetching over QSPI.
+
+Retire when upstream's QSPI linker script and startup provide equivalent `.ARM.extab*`
+retention and `.itcmram_text` relocation.
 
 ## Updating a patched submodule
 

@@ -245,7 +245,7 @@ static void LogActivePreset()
         p.ir_name[0]    ? p.ir_name    : "(off)",
         audio_engine.HasModel() ? 1 : 0,
         audio_engine.GetBypass() ? 1 : 0,
-        model_failed ? "  <-- model unsupported (not a 3ch A2 nano), bypassed" : "");
+        model_failed ? "  <-- model failed to load or unsupported, bypassed" : "");
 }
 
 static void BuildNamePointers()
