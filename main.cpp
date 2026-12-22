@@ -206,7 +206,26 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
     }
     else
     {
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        // In diagnostic builds only: if the previous block overran the 1 ms
+        // deadline, skip DSP for one block so main() / USB serial is never
+        // starved and can report the exact over-budget cpu_peak measurement.
+        static bool diag_backoff = false;
+        if (diag_backoff)
+        {
+            diag_backoff = false;
+            for (size_t i = 0; i < frames; ++i)
+                mono_out[i] = 0.0f;
+        }
+        else
+        {
+            audio_engine.Process(mono_in, mono_out, frames);
+            if ((DWT->CYCCNT - t0) > 470000u)
+                diag_backoff = true;
+        }
+#else
         audio_engine.Process(mono_in, mono_out, frames);
+#endif
     }
 
     for (size_t i = 0; i < frames; ++i)
@@ -838,7 +857,9 @@ int main()
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
         if (now - last_diag_ms >= 1000)
         {
-            float cb_ms = static_cast<float>(cb_max_cyc) / 480000.0f;
+            float cb_ms  = static_cast<float>(cb_max_cyc) / 480000.0f;
+            float nam_ms = static_cast<float>(audio_engine.ConsumeMaxNamCycles()) / 480000.0f;
+            float ir_ms  = static_cast<float>(audio_engine.ConsumeMaxIrCycles()) / 480000.0f;
             audio_overload = (cb_max_cyc > kCbOverloadCyc);
             float input_peak = diag_input_peak;
             float output_peak = diag_output_peak;
@@ -846,8 +867,8 @@ int main()
             diag_input_peak = 0.0f;
             diag_output_peak = 0.0f;
             diag_diff_peak = 0.0f;
-            daisy_seed.PrintLine("cb=%lu  cpu_peak=%.3fms%s  in=%.4f  out=%.4f  diff=%.4f  gain=%.2f  vol=%.2f  bypass=%s  heap=%luK/sdram=%luK",
-                (unsigned long)cb_count, cb_ms,
+            daisy_seed.PrintLine("cb=%lu  cpu_peak=%.3fms (nam=%.3f ir=%.3f)%s  in=%.4f  out=%.4f  diff=%.4f  gain=%.2f  vol=%.2f  bypass=%s  heap=%luK/sdram=%luK",
+                (unsigned long)cb_count, cb_ms, nam_ms, ir_ms,
                 audio_overload ? "  !OVERLOAD" : "",
                 (double)input_peak,
                 (double)output_peak,

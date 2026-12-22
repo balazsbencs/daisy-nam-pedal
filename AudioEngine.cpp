@@ -52,9 +52,16 @@ void AudioEngine::Process(const float* in, float* out, size_t frames)
     nam::DSP* model = active_model_.load();
     if (model)
     {
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t nam_t0 = DWT->CYCCNT;
+#endif
         float* inp = scratch_in_;
         float* outp = scratch_out_;
         model->process(&inp, &outp, static_cast<int>(frames));
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t nam_cyc = DWT->CYCCNT - nam_t0;
+        if (nam_cyc > diag_nam_max_cyc_) diag_nam_max_cyc_ = nam_cyc;
+#endif
     }
     else
     {
@@ -66,7 +73,16 @@ void AudioEngine::Process(const float* in, float* out, size_t frames)
     // IR convolution stage.
     IIRConvolver* ir = active_ir_.load();
     if (ir)
+    {
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t ir_t0 = DWT->CYCCNT;
+#endif
         ir->Process(scratch_out_, scratch_out_, frames);
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t ir_cyc = DWT->CYCCNT - ir_t0;
+        if (ir_cyc > diag_ir_max_cyc_) diag_ir_max_cyc_ = ir_cyc;
+#endif
+    }
 
 #if NAM_ENABLE_REALTIME_EFFECTS
     eq_.Process(scratch_out_, frames);
