@@ -1,6 +1,12 @@
 #include "AudioEngine.h"
 #include "IRLoader.h"
 
+#if defined(__arm__) && !defined(HOST_BUILD)
+#define NAM_ENG_ITCM __attribute__((section(".itcmram_text")))
+#else
+#define NAM_ENG_ITCM
+#endif
+
 void AudioEngine::Init(size_t block_size, float sample_rate)
 {
     (void)block_size;
@@ -10,7 +16,7 @@ void AudioEngine::Init(size_t block_size, float sample_rate)
     delay_.Init(sample_rate);
 }
 
-void AudioEngine::Process(const float* in, float* out, size_t frames)
+NAM_ENG_ITCM void AudioEngine::Process(const float* in, float* out, size_t frames)
 {
     if (frames > kMaxBlock)
     {

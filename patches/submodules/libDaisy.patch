@@ -1,7 +1,18 @@
 diff --git a/core/STM32H750IB_qspi.lds b/core/STM32H750IB_qspi.lds
-index 8e3eb131..16fc4b82 100644
+index 8e3eb131..62932ac5 100644
 --- a/core/STM32H750IB_qspi.lds
 +++ b/core/STM32H750IB_qspi.lds
+@@ -36,8 +36,8 @@ SECTIONS
+ 		. = ALIGN(4);
+ 		_stext = .;
+ 
+-		*(.text)
+-		*(.text*)
++		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text)
++		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text*)
+ 		*(.rodata)
+ 		*(.rodata*)
+ 		*(.glue_7)
 @@ -49,10 +49,16 @@ SECTIONS
  
  	} > QSPIFLASH
@@ -20,7 +31,7 @@ index 8e3eb131..16fc4b82 100644
  		*(.gnu.linkonce.armextab.*)
  		. = ALIGN(4);
  	} > QSPIFLASH
-@@ -121,6 +127,27 @@ SECTIONS
+@@ -121,6 +127,31 @@ SECTIONS
  
  	_sidata = LOADADDR(.data);
  
@@ -37,6 +48,10 @@ index 8e3eb131..16fc4b82 100644
 +		PROVIDE(__itcm_text_start__ = _sitcm_text);
 +		*(.itcmram_text)
 +		*(.itcmram_text*)
++		*arm_rfft_fast_f32.o(.text .text*)
++		*arm_cfft_f32.o(.text .text*)
++		*arm_cfft_radix8_f32.o(.text .text*)
++		*arm_bitreversal2.o(.text .text*)
 +		. = ALIGN(4);
 +		_eitcm_text = .;
 +
@@ -48,7 +63,7 @@ index 8e3eb131..16fc4b82 100644
  	.bss (NOLOAD) :
  	{
  		. = ALIGN(4);
-@@ -267,4 +294,4 @@ SECTIONS
+@@ -267,4 +298,4 @@ SECTIONS
          libgcc.a ( * )
      }
  
