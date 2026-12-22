@@ -207,13 +207,13 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
     else
     {
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
-        // In diagnostic builds only: if the previous block overran the 1 ms
-        // deadline, skip DSP for one block so main() / USB serial is never
-        // starved and can report the exact over-budget cpu_peak measurement.
-        static bool diag_backoff = false;
-        if (diag_backoff)
+        // In diagnostic builds only: if a block overruns the 1 ms deadline,
+        // back off for 4 blocks (4 ms) so main() / USB serial is never starved
+        // and can always report the exact over-budget cpu_peak measurement.
+        static uint8_t diag_backoff = 0;
+        if (diag_backoff > 0)
         {
-            diag_backoff = false;
+            --diag_backoff;
             for (size_t i = 0; i < frames; ++i)
                 mono_out[i] = 0.0f;
         }
@@ -221,7 +221,7 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
         {
             audio_engine.Process(mono_in, mono_out, frames);
             if ((DWT->CYCCNT - t0) > 470000u)
-                diag_backoff = true;
+                diag_backoff = 4;
         }
 #else
         audio_engine.Process(mono_in, mono_out, frames);
@@ -463,6 +463,31 @@ int main()
         daisy_seed.PrintLine("Preset 0 loaded.");
         if constexpr (kDisableIrForTiming)
             daisy_seed.PrintLine("IR disabled for NAM+EQ timing probe.");
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        // Synchronous 2-block benchmark before StartAudio() so USB serial always
+        // reports exact cold/warm NAM+IR cycle counts even if a model overruns.
+        {
+            float bench_in[hw::AUDIO_BLOCK_SIZE] = {};
+            float bench_out[hw::AUDIO_BLOCK_SIZE] = {};
+            for (int run = 0; run < 2; ++run)
+            {
+                audio_engine.ConsumeMaxNamCycles();
+                audio_engine.ConsumeMaxIrCycles();
+                uint32_t bt0 = DWT->CYCCNT;
+                audio_engine.Process(bench_in, bench_out, hw::AUDIO_BLOCK_SIZE);
+                uint32_t btot = DWT->CYCCNT - bt0;
+                uint32_t bnam = audio_engine.ConsumeMaxNamCycles();
+                uint32_t bir  = audio_engine.ConsumeMaxIrCycles();
+                daisy_seed.PrintLine("Bench[%d]: total=%.3fms (nam=%.3f ir=%.3f) heap=%luK/sdram=%luK",
+                    run,
+                    static_cast<double>(btot) / 480000.0,
+                    static_cast<double>(bnam) / 480000.0,
+                    static_cast<double>(bir) / 480000.0,
+                    (unsigned long)(g_sram_heap_used / 1024),
+                    (unsigned long)(g_sdram_heap_used / 1024));
+            }
+        }
+#endif
         System::Delay(200);
     }
 

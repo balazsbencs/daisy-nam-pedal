@@ -107,7 +107,7 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..5b67b98 100644
+index 33af67a..7f11c4e 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
@@ -695,7 +695,7 @@ index 33af67a..5b67b98 100644
    for (int i = 0; i < Channels; i++)
      _rechannel_w[i] = take();
  
-@@ -226,529 +520,1721 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
+@@ -226,529 +520,1683 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
      Layer& L = _layers[li];
      const int K = L.kernel_size;
  
@@ -1179,138 +1179,97 @@ index 33af67a..5b67b98 100644
 +static_assert(offsetof(L1x1OpArgs, num_quads) == 32, "L1x1OpArgs layout mismatch");
 +#endif
 +
-+// Hand-scheduled Cortex-M7 Thumb-2 fused SMLAD + QADD16 kernels.
-+// Uses caller-saved FPU registers s0..s15 to hold loop-invariant pointers and
-+// constants with zero stack spills inside the inner tap loop and zero per-quad
-+// function call overhead (92 conv calls + 88 l1x1 calls per block vs 2,160).
++// Hand-scheduled Cortex-M7 Thumb-2 dual-issue SMLAD + QADD16 kernels.
++// Uses immediate-offset LDR [Rn, #imm] strictly interleaved with SMLAD so
++// Cortex-M7 dual-issues LDR + SMLAD in 1 cycle (eliminating post-indexed LDR
++// dual-issue stalls), plus caller-saved FPU registers s0..s15 for loop state.
 +#if NAM_A2_USE_ARM_ASM
 +
-+#define NAM_SMLAD_TAP_BODY                                     \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "ldr r3,  [r0], #4\n"                                        \
++#define NAM_SMLAD_TAP_CORE                                     \
++  /* p = 0 */                                                  \
++  "ldr r2,  [r0, #0]\n"                                        \
++  "ldr r3,  [r0, #4]\n"                                        \
 +  "ldr r12, [r1, #0]\n"                                        \
 +  "ldr lr,  [r1, #16]\n"                                       \
-+  "smlad r4,  r2, r12, r4\n"                                   \
-+  "smlad r8,  r3, r12, r8\n"                                   \
++  "smlad r4,  r2,  r12, r4\n"                                  \
++  "smlad r8,  r3,  r12, r8\n"                                  \
 +  "ldr r12, [r1, #32]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
++  "smlad r5,  r2,  lr,  r5\n"                                  \
++  "smlad r9,  r3,  lr,  r9\n"                                  \
 +  "ldr lr,  [r1, #48]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
++  "smlad r6,  r2,  r12, r6\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
 +  "ldr r12, [r1, #4]\n"                                        \
-+  "smlad r11, r3, lr,  r11\n"                                  \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
++  "ldr r2,  [r0, #8]\n"                                        \
++  "smlad r11, r3,  lr,  r11\n"                                 \
 +  /* p = 1 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
 +  "ldr lr,  [r1, #20]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
++  "smlad r4,  r2,  r12, r4\n"                                  \
++  "ldr r3,  [r0, #12]\n"                                       \
++  "smlad r5,  r2,  lr,  r5\n"                                  \
++  "smlad r8,  r3,  r12, r8\n"                                  \
 +  "ldr r12, [r1, #36]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
++  "smlad r9,  r3,  lr,  r9\n"                                  \
 +  "ldr lr,  [r1, #52]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
++  "smlad r6,  r2,  r12, r6\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
 +  "ldr r12, [r1, #8]\n"                                        \
-+  "smlad r11, r3, lr,  r11\n"                                  \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
++  "ldr r2,  [r0, #16]\n"                                       \
++  "smlad r11, r3,  lr,  r11\n"                                 \
 +  /* p = 2 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
 +  "ldr lr,  [r1, #24]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
++  "smlad r4,  r2,  r12, r4\n"                                  \
++  "ldr r3,  [r0, #20]\n"                                       \
++  "smlad r5,  r2,  lr,  r5\n"                                  \
++  "smlad r8,  r3,  r12, r8\n"                                  \
 +  "ldr r12, [r1, #40]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
++  "smlad r9,  r3,  lr,  r9\n"                                  \
 +  "ldr lr,  [r1, #56]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
++  "smlad r6,  r2,  r12, r6\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
 +  "ldr r12, [r1, #12]\n"                                       \
-+  "smlad r11, r3, lr,  r11\n"                                  \
-+  /* p = 3 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
++  "ldr r2,  [r0, #24]\n"                                       \
++  "smlad r11, r3,  lr,  r11\n"                                 \
++  /* p = 3 (up to final 4 SMLADs) */                           \
 +  "ldr lr,  [r1, #28]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
++  "smlad r4,  r2,  r12, r4\n"                                  \
++  "ldr r3,  [r0, #28]\n"                                       \
++  "smlad r5,  r2,  lr,  r5\n"                                  \
++  "smlad r8,  r3,  r12, r8\n"                                  \
 +  "ldr r12, [r1, #44]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
-+  "ldr lr,  [r1, #60]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "smlad r10, r3, r12, r10\n"                                  \
-+  "smlad r11, r3, lr,  r11\n"
++  "smlad r9,  r3,  lr,  r9\n"                                  \
++  "ldr lr,  [r1, #60]\n"
 +
-+// Pipelined tap body for K=6: overlaps next tap's r1 = next_sreg + s1 (f_off)
++#define NAM_SMLAD_TAP_BODY                                     \
++  NAM_SMLAD_TAP_CORE                                           \
++  "smlad r6,  r2,  r12, r6\n"                                  \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
++  "smlad r11, r3,  lr,  r11\n"
++
++#define NAM_SMLAD_TAP_BODY_ADV                                 \
++  NAM_SMLAD_TAP_CORE                                           \
++  "add r0, r0, #32\n"                                          \
++  "smlad r6,  r2,  r12, r6\n"                                  \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
++  "smlad r11, r3,  lr,  r11\n"
++
++// Pipelined tap body for K=6: overlaps r0 += 32 and next tap's r1 = next_sreg + s1
 +// directly with p=3's final SMLADs!
 +#define NAM_SMLAD_TAP_BODY_NEXT(NEXT_SREG)                     \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "ldr r12, [r1, #0]\n"                                        \
-+  "ldr lr,  [r1, #16]\n"                                       \
-+  "smlad r4,  r2, r12, r4\n"                                   \
-+  "smlad r8,  r3, r12, r8\n"                                   \
-+  "ldr r12, [r1, #32]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
-+  "ldr lr,  [r1, #48]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
-+  "ldr r12, [r1, #4]\n"                                        \
-+  "smlad r11, r3, lr,  r11\n"                                  \
-+  /* p = 1 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
-+  "ldr lr,  [r1, #20]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
-+  "ldr r12, [r1, #36]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
-+  "ldr lr,  [r1, #52]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
-+  "ldr r12, [r1, #8]\n"                                        \
-+  "smlad r11, r3, lr,  r11\n"                                  \
-+  /* p = 2 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
-+  "ldr lr,  [r1, #24]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
-+  "ldr r12, [r1, #40]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
-+  "ldr lr,  [r1, #56]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
-+  "ldr r2,  [r0], #4\n"                                        \
-+  "smlad r10, r3, r12, r10\n"                                  \
-+  "ldr r12, [r1, #12]\n"                                       \
-+  "smlad r11, r3, lr,  r11\n"                                  \
-+  /* p = 3 */                                                  \
-+  "ldr r3,  [r0], #4\n"                                        \
-+  "smlad r4,  r2, r12, r4\n"                                   \
-+  "ldr lr,  [r1, #28]\n"                                       \
-+  "smlad r8,  r3, r12, r8\n"                                   \
-+  "ldr r12, [r1, #44]\n"                                       \
-+  "smlad r5,  r2, lr,  r5\n"                                   \
-+  "smlad r9,  r3, lr,  r9\n"                                   \
-+  "ldr lr,  [r1, #60]\n"                                       \
-+  "smlad r6,  r2, r12, r6\n"                                   \
++  NAM_SMLAD_TAP_CORE                                           \
++  "add r0, r0, #32\n"                                          \
++  "smlad r6,  r2,  r12, r6\n"                                  \
 +  "vmov r1, " NEXT_SREG "\n"                                   \
-+  "smlad r7,  r2, lr,  r7\n"                                   \
++  "smlad r7,  r2,  lr,  r7\n"                                  \
 +  "vmov r2, s1\n"                                              \
-+  "smlad r10, r3, r12, r10\n"                                  \
++  "smlad r10, r3,  r12, r10\n"                                 \
 +  "add r1, r1, r2\n"                                           \
-+  "smlad r11, r3, lr,  r11\n"
++  "smlad r11, r3,  lr,  r11\n"
 +
 +// Shared fused post-conv epilogue operating directly on registers r4..r11:
 +//   LeakyReLU(SMMULR) -> ASR -> SSAT #16 -> PKHBT -> z_q -> QADD16 head_sum.
@@ -1478,15 +1437,15 @@ index 33af67a..5b67b98 100644
 +    "4:\n"
 +    "vmov r2, s5\n  vmov r3, s1\n"
 +    "ldr r1, [r2, #0]\n  add r1, r1, r3\n"
-+    NAM_SMLAD_TAP_BODY
++    NAM_SMLAD_TAP_BODY_ADV
 +
 +    "vmov r2, s5\n  vmov r3, s1\n"
 +    "ldr r1, [r2, #4]\n  add r1, r1, r3\n"
-+    NAM_SMLAD_TAP_BODY
++    NAM_SMLAD_TAP_BODY_ADV
 +
 +    "vmov r2, s5\n  vmov r3, s1\n"
 +    "ldr r1, [r2, #8]\n  add r1, r1, r3\n"
-+    NAM_SMLAD_TAP_BODY
++    NAM_SMLAD_TAP_BODY_ADV
 +
 +    "vmov r2, s5\n  add r2, r2, #12\n  vmov s5, r2\n"
 +    "vmov r3, s4\n  cmp r2, r3\n  bne.w 4b\n"
@@ -1567,7 +1526,9 @@ index 33af67a..5b67b98 100644
 +  );
 +}
 +
++#undef NAM_SMLAD_TAP_CORE
 +#undef NAM_SMLAD_TAP_BODY
++#undef NAM_SMLAD_TAP_BODY_ADV
 +#undef NAM_SMLAD_TAP_BODY_NEXT
 +#undef NAM_CONV_FUSED_EPILOGUE
 +
@@ -2232,8 +2193,9 @@ index 33af67a..5b67b98 100644
 -    arena_total += slot_sizes[i];
 +    slot_words[i] = static_cast<size_t>(L.ring_cap + maxBufferSize) * kWordsPerFrame;
 +
-+    // Prioritize placing smaller-dilation layers in DTCM.
-+    if (L.max_lookback <= 250)
++    // Prioritize placing smaller-dilation layers (including D=64, max_lookback=320)
++    // in zero-wait-state DTCM so only the two huge K=15 layers spill to AXI SRAM.
++    if (L.max_lookback <= 350)
 +    {
 +      if (uint32_t* p = _dtcm.alloc<uint32_t>(slot_words[i]))
 +      {
@@ -2854,7 +2816,7 @@ index 33af67a..5b67b98 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,55 +2242,78 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,55 +2204,78 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
  
@@ -2967,7 +2929,7 @@ index 33af67a..5b67b98 100644
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
  // -----------------------------------------------------------------------------
-@@ -814,11 +2323,7 @@ struct A2FastConfig : public ModelConfig
+@@ -814,11 +2285,7 @@ struct A2FastConfig : public ModelConfig
  
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
@@ -2980,7 +2942,7 @@ index 33af67a..5b67b98 100644
    }
  };
  
-@@ -873,23 +2378,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+@@ -873,23 +2340,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -3004,7 +2966,7 @@ index 33af67a..5b67b98 100644
    if (config.value("in_channels", 1) != 1)
      return false;
  
-@@ -907,7 +2407,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -907,7 +2369,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
  
@@ -3012,7 +2974,7 @@ index 33af67a..5b67b98 100644
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +2416,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +2378,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3020,7 +2982,7 @@ index 33af67a..5b67b98 100644
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +2425,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +2387,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3028,7 +2990,7 @@ index 33af67a..5b67b98 100644
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +2436,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +2398,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3036,7 +2998,7 @@ index 33af67a..5b67b98 100644
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +2443,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +2405,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3044,7 +3006,7 @@ index 33af67a..5b67b98 100644
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +2450,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +2412,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3057,7 +3019,7 @@ index 33af67a..5b67b98 100644
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +2462,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +2424,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
  
@@ -3065,7 +3027,7 @@ index 33af67a..5b67b98 100644
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +2472,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +2434,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
  
@@ -3073,7 +3035,7 @@ index 33af67a..5b67b98 100644
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +2479,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +2441,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3087,7 +3049,7 @@ index 33af67a..5b67b98 100644
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +2499,39 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +2461,39 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
