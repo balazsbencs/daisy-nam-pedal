@@ -77,6 +77,10 @@ static volatile uint32_t irq_gaps = 0;
 static uint32_t block_cycles = 480000;
 static uint32_t irq_samples[1000];
 static std::atomic<uint32_t> sample_count{0};
+// USB can miss early messages. Save the text, never rerun the model
+// benchmarks once the audio interrupt owns the DSP state.
+static char boot_k6[128] = {};
+static char boot_a2[128] = {};
 
 // libDaisy dispatches both SAI1 streams through HAL. Time only the handler
 // that actually calls AudioCallback, including deinterleave and conversion.
@@ -544,18 +548,16 @@ int main()
                         (unsigned)count, (unsigned long)result.fft_cycles,
                         (unsigned long)result.fir_cycles, result.snr_db);
             }
-            char a2_buf[128] = {};
-            nam_a2_run_k6_bench(audio_engine.ActiveModel(), a2_buf, sizeof(a2_buf));
-            if (a2_buf[0])
+            nam_a2_run_k6_bench(audio_engine.ActiveModel(), boot_k6, sizeof(boot_k6));
+            if (boot_k6[0])
             {
-                daisy_seed.PrintLine("%s", a2_buf);
+                daisy_seed.PrintLine("%s", boot_k6);
                 System::Delay(50);
-                a2_buf[0] = '\0';
             }
-            nam_a2_run_substage_bench(audio_engine.ActiveModel(), a2_buf, sizeof(a2_buf));
-            if (a2_buf[0])
+            nam_a2_run_substage_bench(audio_engine.ActiveModel(), boot_a2, sizeof(boot_a2));
+            if (boot_a2[0])
             {
-                daisy_seed.PrintLine("%s", a2_buf);
+                daisy_seed.PrintLine("%s", boot_a2);
                 System::Delay(50);
             }
             daisy_seed.PrintLine("Heap: sram=%luK sdram=%luK",
@@ -613,6 +615,7 @@ int main()
     uint32_t last_diag_ms = now;
     uint32_t last_diag_tick = System::GetTick();
     uint32_t last_count = cb_count;
+    unsigned diag_report = 0;
 #endif
     uint32_t last_perf_refresh_ms = now;
     uint32_t last_tuner_refresh_ms = now;
@@ -994,6 +997,13 @@ int main()
                     irq_samples[499] * us, irq_samples[989] * us, irq_samples[999] * us);
                 sample_count.store(0, std::memory_order_release);
             }
+            // Stagger the cached lines across reports 2 and 3, then repeat
+            // every ten reports for terminals that connect later.
+            diag_report = (diag_report + 1) % 10;
+            if (diag_report == 2 && boot_k6[0])
+                daisy_seed.PrintLine("Boot %.120s", boot_k6);
+            if (diag_report == 3 && boot_a2[0])
+                daisy_seed.PrintLine("Boot %.120s", boot_a2);
             last_diag_tick = tick;
             last_count = count;
             last_diag_ms = now;

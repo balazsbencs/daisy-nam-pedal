@@ -78,10 +78,10 @@ C_DEFS = \
   -DARM_TABLE_BITREVIDX_FLT_64 \
   -DARM_TABLE_TWIDDLECOEF_RFFT_F32_128
 
-# Keep the board-tested LDR schedule as the default. A2_K6_PAIRED=1
-# remains a shorthand for the previous LDRD experiment.
+# Offset and spread tied on the board. Default to the simpler offset loop.
+# A2_K6_PAIRED=1 remains a shorthand for the previous LDRD experiment.
 A2_K6_PAIRED ?= 0
-A2_K6_SCHEDULE ?= $(if $(filter 1,$(A2_K6_PAIRED)),paired,base)
+A2_K6_SCHEDULE ?= $(if $(filter 1,$(A2_K6_PAIRED)),paired,offset)
 K6_SCHEDULES = base offset spread paired
 ifeq ($(filter $(K6_SCHEDULES),$(A2_K6_SCHEDULE)),)
 $(error A2_K6_SCHEDULE must be one of $(K6_SCHEDULES))

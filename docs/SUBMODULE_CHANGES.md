@@ -79,8 +79,9 @@ For STM32H750 Cortex-M7 realtime performance:
   shift-13 weights and unshifted residuals. Other shifts and block sizes retain
   their fallback paths. K6 has specialised head shifts of 3, 4 and 5.
 - All eight K6 kernels use the same four-frame, two-output inner loop.
-  The default uses single loads (LDR). On a 480 MHz Daisy Seed, the
-  48-frame boot test took 12,438 cycles with LDR and 14,598 with LDRD
+  The default uses single loads with fixed weight offsets. On a 480 MHz
+  Daisy Seed, the 48-frame boot test took 12,438 cycles with the original
+  single-load schedule and 14,598 with LDRD
   for both DTCM and heap histories. The paired schedule executed fewer
   instructions in emulation but took more cycles on the board.
 
@@ -89,10 +90,17 @@ schedules use the same weights and arithmetic.
 
 | Build value | Serial label | Load order |
 |---|---|---|
-| `base` (default) | `LDR` | Original single loads with a weight pointer advance between taps |
-| `offset` | `offset` | Advance once after tap three, prepare the first history address during the input mix and interleave a weight load with each tap transition |
+| `base` | `LDR` | Original single loads with a weight pointer advance between taps |
+| `offset` (default) | `offset` | Advance once after tap three, prepare the first history address during the input mix and interleave a weight load with each tap transition |
 | `spread` | `spread` | Same as offset, with an independent SMLAD between the second weight and second frame loads |
 | `paired` | `LDRD` | Load two packed weights at once, also selectable with `A2_K6_PAIRED=1` |
+
+On preset 0 with full A2 and a near-silent input, the median of four
+1,000-interrupt batch p99 values was 938.9 µs for `base`, 932.9 µs for
+`offset` and 932.8 µs for `spread`. All three runs reported zero overruns,
+gaps and skipped blocks. The difference between `offset` and `spread`
+was smaller than the variation between batches, so the firmware uses
+the simpler `offset` schedule. Retest with other presets and input levels.
 
 #### Testing and timing full A2
 
@@ -125,7 +133,10 @@ into a private buffer. It rotates the order and reports the best of eight
 warm runs per schedule. Check for `match=yes` before comparing timings.
 The `live` field identifies the compiled schedule. The benchmark never
 switches it automatically. Production includes only the selected schedule.
-Compare live IRQ p99 and max on the same preset across the two builds
+If USB misses the boot output, the diagnostic firmware repeats the cached
+K6 and A2 lines on reports 2 and 3, then every ten reports. The `Boot`
+prefix identifies results from startup, even after a preset change.
+Compare live IRQ p99 and max on the same preset across builds
 before drawing conclusions about callback headroom.
 
 The boot A2 profile includes the unrolled residual time (`q`) and shifted
