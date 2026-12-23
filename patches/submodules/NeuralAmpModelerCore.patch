@@ -107,7 +107,7 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..798a6a2 100644
+index 33af67a..a29df65 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
@@ -710,7 +710,7 @@ index 33af67a..798a6a2 100644
        {
          for (int k = 0; k < K; k++)
          {
-@@ -242,513 +533,1906 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
+@@ -242,15 +533,12 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
      for (int i = 0; i < Channels; i++)
        L.conv_b[i] = take();
  
@@ -722,18 +722,22 @@ index 33af67a..798a6a2 100644
 -    // Store at l1x1_w[j * Channels + i] (col-major Channels × Bottleneck).
 -    for (int i = 0; i < Channels; i++) // row (out = Channels)
 +    for (int i = 0; i < Channels; i++)
-+    {
+     {
+-      for (int j = 0; j < Channels; j++) // col (in = Bottleneck)
 +      for (int j = 0; j < Channels; j++)
-+      {
-+        L.l1x1_w[j * Channels + i] = take();
-+      }
-+    }
-+    for (int i = 0; i < Channels; i++)
-+      L.l1x1_b[i] = take();
-+  }
-+
-+  for (int j = 0; j < Channels; j++)
-+  {
+       {
+         L.l1x1_w[j * Channels + i] = take();
+       }
+@@ -259,496 +547,2192 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
+       L.l1x1_b[i] = take();
+   }
+ 
+-  // Head rechannel: Bottleneck -> 1, kernel=16, bias.
+-  // Read order: for i in 1: for j in Bottleneck: for k in 16.
+-  // Store at _head_w[k][j] (row=0 since out=1, column-major => just Channels floats per tap).
+   for (int j = 0; j < Channels; j++)
+   {
+-    for (int k = 0; k < kHeadKernelSize; k++)
 +    for (int k = 0; k < kHeadKernelSize; k++)
 +    {
 +      _head_w[k][j] = take();
@@ -843,8 +847,7 @@ index 33af67a..798a6a2 100644
 +      _layers[i].history = dtcm_slots[i];
 +    }
 +    else
-     {
--      for (int j = 0; j < Channels; j++) // col (in = Bottleneck)
++    {
 +      _layers[i].history = _history_arena.data() + arena_offset;
 +      arena_offset += slot_sizes[i];
 +    }
@@ -1095,6 +1098,17 @@ index 33af67a..798a6a2 100644
 +#endif
 +}
 +
++static inline int32_t smlaw_op(int32_t w, int16_t x, int32_t acc)
++{
++#if NAM_A2_USE_ARM_ASM
++  int32_t res;
++  asm("smlawb %0, %1, %2, %3" : "=r"(res) : "r"(w), "r"(static_cast<int32_t>(x)), "r"(acc));
++  return res;
++#else
++  return acc + static_cast<int32_t>((static_cast<int64_t>(w) * static_cast<int64_t>(x)) >> 16);
++#endif
++}
++
 +static inline int32_t fast_lrintf(float x)
 +{
 +#if NAM_A2_USE_ARM_ASM
@@ -1283,31 +1297,122 @@ index 33af67a..798a6a2 100644
 +  "ldr   r4,  [r1, #0]\n"                                      \
 +  "ldr   r5,  [r1, #16]\n"
 +
-+// Zero-stall quad init: loads xq[0..3] with >=2 insn distance before MLA.
-+// Uses lr temporarily for cb1 until the final `mla lr, r5, r4, lr`.
-+#define NAM_CONV_QUAD_INIT_4X2(XQ_LOAD_INSN, XQ_STORE_INSN)    \
++// Zero-stall SMLAWB/SMLAWT quad init using 16-bit packed xq loads (r0 = xq_ptr).
++// Uses lr temporarily for cb1 until the final `smlawt lr, r5, r4, lr`.
++#define NAM_CONV_QUAD_INIT_SMLAW(XQ_LOAD_INSN, XQ_STORE_INSN)  \
 +  XQ_LOAD_INSN                                                 \
-+  "vmov  r1,  s10\n"                                           \
-+  "vmov  r3,  s12\n"                                           \
-+  "vmov  r5,  s13\n"                                           \
-+  "vmov  lr,  s11\n"                                           \
-+  "ldrsh r2,  [r0, #0]\n"                                      \
-+  "ldrsh r4,  [r0, #2]\n"                                      \
-+  "mla   r6,  r3, r2, r1\n"                                    \
-+  "mla   r10, r5, r2, lr\n"                                    \
-+  "ldrsh r2,  [r0, #4]\n"                                      \
-+  "mla   r7,  r3, r4, r1\n"                                    \
-+  "mla   r11, r5, r4, lr\n"                                    \
-+  "ldrsh r4,  [r0, #6]\n"                                      \
-+  "mla   r8,  r3, r2, r1\n"                                    \
-+  "mla   r12, r5, r2, lr\n"                                    \
-+  "add   r0,  r0, #8\n"                                        \
-+  "mla   r9,  r3, r4, r1\n"                                    \
-+  "mla   lr,  r5, r4, lr\n"                                    \
-+  XQ_STORE_INSN
++  "vmov   r1,  s10\n"                                          \
++  "vmov   r3,  s12\n"                                          \
++  "vmov   r5,  s13\n"                                          \
++  "vmov   lr,  s11\n"                                          \
++  "ldr    r2,  [r0, #0]\n"                                     \
++  "ldr    r4,  [r0, #4]\n"                                     \
++  "add    r0,  r0, #8\n"                                       \
++  XQ_STORE_INSN                                                \
++  "smlawb r6,  r3, r2, r1\n"                                   \
++  "smlawb r10, r5, r2, lr\n"                                   \
++  "smlawt r7,  r3, r2, r1\n"                                   \
++  "smlawt r11, r5, r2, lr\n"                                   \
++  "smlawb r8,  r3, r4, r1\n"                                   \
++  "smlawb r12, r5, r4, lr\n"                                   \
++  "smlawt r9,  r3, r4, r1\n"                                   \
++  "smlawt lr,  r5, r4, lr\n"
 +
-+// Interleaved LeakyReLU -> ASR -> SSAT -> 16-bit STR to z_q (r6..r9, r10..r12, lr).
-+// Uses LOW regs r0=kLeakyMul, r1=rs0, r2=rs1, r3=z_q_ptr, r4=scratch!
++// SMLAWB/SMLAWT quad init with folded Tap-0 weight preload for K=6 middle layers.
++#define NAM_CONV_QUAD_INIT_SMLAW_K6(XQ_LOAD_INSN, XQ_STORE_INSN) \
++  XQ_LOAD_INSN                                                   \
++  "vmov   r1,  s10\n"                                            \
++  "vmov   r3,  s12\n"                                            \
++  "vmov   r5,  s13\n"                                            \
++  "vmov   lr,  s11\n"                                            \
++  "ldr    r2,  [r0, #0]\n"                                       \
++  "ldr    r4,  [r0, #4]\n"                                       \
++  "add    r0,  r0, #8\n"                                         \
++  XQ_STORE_INSN                                                  \
++  "vmov   r0,  s2\n"                                             \
++  "smlawb r6,  r3, r2, r1\n"                                     \
++  "smlawb r10, r5, r2, lr\n"                                     \
++  "smlawt r7,  r3, r2, r1\n"                                     \
++  "smlawt r11, r5, r2, lr\n"                                     \
++  "ldr    r2,  [r0, #0]\n"                                       \
++  "smlawb r8,  r3, r4, r1\n"                                     \
++  "smlawb r12, r5, r4, lr\n"                                     \
++  "smlawt r9,  r3, r4, r1\n"                                     \
++  "vmov   r1,  s3\n"                                             \
++  "ldr    r3,  [r0, #4]\n"                                       \
++  "smlawt lr,  r5, r4, lr\n"                                     \
++  "vmov   r4,  s1\n"                                             \
++  "add    r1,  r1, r4\n"                                         \
++  "ldr    r4,  [r1, #0]\n"                                       \
++  "ldr    r5,  [r1, #16]\n"
++
++// Fused LeakyReLU + constant `ssat ..., asr #12` + z_q store + head_sum QADD16 + loop step.
++// Eliminates 8 variable ASR instructions, stack head_ptr/quad_rem spills, and dual-issues all loads/stores!
++#define NAM_CONV_EPILOGUE_4X2_C12(HEAD_SREG, END_SREG, HSHIFT_LOAD) \
++  "vmov   r0,  s0\n"                                                \
++  "vmov   r3,  s9\n"                                                \
++  "vmov   r1,  " HEAD_SREG "\n"                                     \
++  HSHIFT_LOAD                                                       \
++  "cmp    r6,  #0\n  it lt\n  smmulrlt r6,  r6,  r0\n"              \
++  "ldr    r5,  [r1, #0]\n"                                          \
++  "cmp    r10, #0\n  it lt\n  smmulrlt r10, r10, r0\n"              \
++  "cmp    r7,  #0\n  it lt\n  smmulrlt r7,  r7,  r0\n"              \
++  "ssat   r6,  #16, r6,  asr #12\n"                                 \
++  "cmp    r11, #0\n  it lt\n  smmulrlt r11, r11, r0\n"              \
++  "ssat   r10, #16, r10, asr #12\n"                                 \
++  "pkhbt  r4,  r6,  r10, lsl #16\n"                                 \
++  "asr    r6,  r6,  r2\n"                                           \
++  "str    r4,  [r3, #0]\n"                                          \
++  "asr    r10, r10, r2\n"                                           \
++  "pkhbt  r4,  r6,  r10, lsl #16\n"                                 \
++  "ssat   r7,  #16, r7,  asr #12\n"                                 \
++  "qadd16 r4,  r4,  r5\n"                                           \
++  "ldr    r5,  [r1, #16]\n"                                         \
++  "ssat   r11, #16, r11, asr #12\n"                                 \
++  "str    r4,  [r1, #0]\n"                                          \
++  "cmp    r8,  #0\n  it lt\n  smmulrlt r8,  r8,  r0\n"              \
++  "pkhbt  r4,  r7,  r11, lsl #16\n"                                 \
++  "cmp    r12, #0\n  it lt\n  smmulrlt r12, r12, r0\n"              \
++  "str    r4,  [r3, #16]\n"                                         \
++  "asr    r7,  r7,  r2\n"                                           \
++  "asr    r11, r11, r2\n"                                           \
++  "pkhbt  r4,  r7,  r11, lsl #16\n"                                 \
++  "ssat   r8,  #16, r8,  asr #12\n"                                 \
++  "qadd16 r4,  r4,  r5\n"                                           \
++  "ldr    r5,  [r1, #32]\n"                                         \
++  "ssat   r12, #16, r12, asr #12\n"                                 \
++  "str    r4,  [r1, #16]\n"                                         \
++  "cmp    r9,  #0\n  it lt\n  smmulrlt r9,  r9,  r0\n"              \
++  "pkhbt  r4,  r8,  r12, lsl #16\n"                                 \
++  "cmp    lr,  #0\n  it lt\n  smmulrlt lr,  lr,  r0\n"              \
++  "str    r4,  [r3, #32]\n"                                         \
++  "asr    r8,  r8,  r2\n"                                           \
++  "asr    r12, r12, r2\n"                                           \
++  "pkhbt  r4,  r8,  r12, lsl #16\n"                                 \
++  "ssat   r9,  #16, r9,  asr #12\n"                                 \
++  "qadd16 r4,  r4,  r5\n"                                           \
++  "ldr    r5,  [r1, #48]\n"                                         \
++  "ssat   lr,  #16, lr,  asr #12\n"                                 \
++  "str    r4,  [r1, #32]\n"                                         \
++  "pkhbt  r4,  r9,  lr,  lsl #16\n"                                 \
++  "asr    r9,  r9,  r2\n"                                           \
++  "str    r4,  [r3, #48]\n"                                         \
++  "asr    lr,  lr,  r2\n"                                           \
++  "add    r3,  r3,  #64\n"                                          \
++  "pkhbt  r4,  r9,  lr,  lsl #16\n"                                 \
++  "vmov   s9,  r3\n"                                                \
++  "qadd16 r4,  r4,  r5\n"                                           \
++  "vmov   r2,  s1\n"                                                \
++  "str    r4,  [r1, #48]\n"                                         \
++  "add    r1,  r1,  #64\n"                                          \
++  "vmov   " HEAD_SREG ", r1\n"                                      \
++  "add    r2,  r2,  #64\n"                                          \
++  "vmov   r3,  " END_SREG "\n"                                      \
++  "vmov   s1,  r2\n"                                                \
++  "cmp    r2,  r3\n"                                                \
++  "bne.w  1b\n"
++
++// Interleaved LeakyReLU -> variable ASR -> SSAT -> 16-bit STR to z_q (fallback path).
 +#define NAM_CONV_LEAKY_AND_ZQ_4X2_MID                          \
 +  "vmov r0, s0\n"                                              \
 +  "vmov r1, s14\n"                                             \
@@ -1370,13 +1475,13 @@ index 33af67a..798a6a2 100644
 +  "qadd16 r5, r5, r3\n"                                        \
 +  "str r5, [r1, #48]\n"
 +
-+// Branch-free K=6 4x2 low-reg kernel for middle layers (layers 1..13, 16..21).
++// Fast-path K=6 4x2 kernel for middle layers with constant shift=12 (rs0 == rs1 == 12).
 +__attribute__((section(".itcmram_text"), noinline, naked))
-+void conv_op_k6_mid(const ConvOpArgs* args)
++void conv_op_k6_mid_c12(const ConvOpArgs* args)
 +{
 +  asm volatile(
 +    "push {r4-r11, lr}\n"
-+    "sub sp, sp, #16\n"
++    "sub sp, sp, #8\n"
 +
 +    "movw r2, #0x5C29\n"
 +    "movt r2, #0x028F\n"
@@ -1397,20 +1502,15 @@ index 33af67a..798a6a2 100644
 +    "ldr r2, [r0, #24]\n vmov s11, r2\n"
 +    "ldr r2, [r0, #28]\n vmov s12, r2\n"
 +    "ldr r2, [r0, #32]\n vmov s13, r2\n"
-+    "ldr r2, [r0, #36]\n vmov s14, r2\n"
-+    "ldr r2, [r0, #40]\n vmov s15, r2\n"
++    "ldr r2, [r0, #16]\n vmov s14, r2\n"       // head_ptr (in VFP reg!)
++    "ldr r2, [r0, #48]\n lsls r2, r2, #6\n vmov s15, r2\n" // end_off_bytes = num_quads * 64
 +
-+    "ldr r2, [r0, #8]\n  str r2, [sp, #0]\n"  // xq_ptr
-+    "ldr r2, [r0, #16]\n str r2, [sp, #4]\n"  // head_ptr
-+    "ldr r2, [r0, #48]\n str r2, [sp, #8]\n"  // quad_rem
-+    "ldr r2, [r0, #44]\n str r2, [sp, #12]\n" // h_rshift
++    "ldr r2, [r0, #8]\n  str r2, [sp, #0]\n"   // xq_ptr
++    "ldr r2, [r0, #44]\n str r2, [sp, #4]\n"   // h_rshift
 +
 +    "1:\n"
-+    NAM_CONV_QUAD_INIT_4X2("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
++    NAM_CONV_QUAD_INIT_SMLAW_K6("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
 +
-+    "vmov r0, s2\n"
-+    "vmov r1, s3\n  vmov r2, s1\n  add r1, r1, r2\n"
-+    NAM_SMLAD_TAP_4X2_PRELOAD
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s4")
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s5")
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s6")
@@ -1418,21 +1518,14 @@ index 33af67a..798a6a2 100644
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s8")
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_FINISH
 +
-+    NAM_CONV_LEAKY_AND_ZQ_4X2_MID
-+    "ldr r1, [sp, #4]\n"
-+    "ldr r2, [sp, #12]\n"
-+    NAM_CONV_HEAD_ACCUM_4X2_MID
-+    "add r1, r1, #64\n  str r1, [sp, #4]\n"
-+    "vmov r2, s1\n  add r2, r2, #64\n  vmov s1, r2\n"
-+    "ldr r3, [sp, #8]\n  subs r3, r3, #1\n  str r3, [sp, #8]\n"
-+    "bne.w 1b\n"
++    NAM_CONV_EPILOGUE_4X2_C12("s14", "s15", "ldr r2, [sp, #4]\n")
 +
-+    "add sp, sp, #16\n"
++    "add sp, sp, #8\n"
 +    "pop {r4-r11, pc}\n"
 +  );
 +}
 +
-+// K=6 4x2 low-reg kernel for edge layers (Layer 0 IsFirst=1, Layer 22 IsLast=1).
++// General K=6 4x2 low-reg kernel (Layer 0 IsFirst=1, Layer 22 IsLast=1, or variable rs != 12).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void conv_op_k6_edge(const ConvOpArgs* args)
 +{
@@ -1469,11 +1562,8 @@ index 33af67a..798a6a2 100644
 +    "ldr r2, [r0, #52]\n str r2, [sp, #16]\n" // flags
 +
 +    "1:\n"
-+    NAM_CONV_QUAD_INIT_4X2("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
++    NAM_CONV_QUAD_INIT_SMLAW_K6("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
 +
-+    "vmov r0, s2\n"
-+    "vmov r1, s3\n  vmov r2, s1\n  add r1, r1, r2\n"
-+    NAM_SMLAD_TAP_4X2_PRELOAD
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s4")
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s5")
 +    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s6")
@@ -1530,9 +1620,69 @@ index 33af67a..798a6a2 100644
 +  );
 +}
 +
-+// Branch-free, register-resident K=15 4x2 low-reg kernel (layers 14 & 15).
++// Fast-path K=15 4x2 kernel with constant shift=12 (zero stack spills!).
 +__attribute__((section(".itcmram_text"), noinline, naked))
-+void conv_op_k15_mid(const ConvOpArgs* args)
++void conv_op_k15_mid_c12(const ConvOpArgs* args)
++{
++  asm volatile(
++    "push {r4-r11, lr}\n"
++
++    "movw r2, #0x5C29\n"
++    "movt r2, #0x028F\n"
++    "vmov s0, r2\n"
++    "movs r2, #0\n"
++    "vmov s1, r2\n"
++    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
++    "ldr r1, [r0, #4]\n  vmov s3, r1\n"
++    "add r2, r1, #60\n   vmov s4, r2\n"
++    "ldr r2, [r0, #8]\n  vmov s6, r2\n"       // xq_ptr
++    "ldr r2, [r0, #16]\n vmov s7, r2\n"       // head_ptr
++    "ldr r2, [r0, #48]\n lsls r2, r2, #6\n vmov s8, r2\n" // end_off_bytes
++    "ldr r2, [r0, #12]\n vmov s9, r2\n"       // z_q_ptr
++
++    "ldr r2, [r0, #20]\n vmov s10, r2\n"
++    "ldr r2, [r0, #24]\n vmov s11, r2\n"
++    "ldr r2, [r0, #28]\n vmov s12, r2\n"
++    "ldr r2, [r0, #32]\n vmov s13, r2\n"
++    "ldr r2, [r0, #44]\n vmov s14, r2\n"      // h_rshift (zero stack!)
++
++    "1:\n"
++    NAM_CONV_QUAD_INIT_SMLAW("vmov r0, s6\n", "vmov s6, r0\n")
++
++    "vmov r0, s2\n"
++    "vmov r1, s3\n  vmov s5, r1\n"
++
++    "4:\n"
++    "ldr r1, [r1, #0]\n"
++    "vmov r4, s1\n"
++    "ldr r2, [r0, #0]\n"
++    "add r1, r1, r4\n"
++    "ldr r3, [r0, #4]\n"
++    "ldr r4, [r1, #0]\n"
++    "ldr r5, [r1, #16]\n"
++    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_TRANS_K15(4)
++    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_TRANS_K15(8)
++    NAM_SMLAD_TAP_4X2_CORE
++    "add r0, r0, #32\n"
++    "vmov r1, s5\n"
++    "smlad r12, r3, r4, r12\n"
++    "add r1, r1, #12\n"
++    "smlad r9, r2, r5, r9\n"
++    "vmov s5, r1\n"
++    "smlad lr, r3, r5, lr\n"
++    "vmov r3, s4\n  cmp r1, r3\n  bne.w 4b\n"
++
++    NAM_CONV_EPILOGUE_4X2_C12("s7", "s8", "vmov r2, s14\n")
++
++    "pop {r4-r11, pc}\n"
++  );
++}
++
++// Fallback K=15 4x2 kernel for variable shifts (rs0 != 12 || rs1 != 12).
++__attribute__((section(".itcmram_text"), noinline, naked))
++void conv_op_k15_mid_var(const ConvOpArgs* args)
 +{
 +  asm volatile(
 +    "push {r4-r11, lr}\n"
@@ -1560,7 +1710,7 @@ index 33af67a..798a6a2 100644
 +    "ldr r2, [r0, #44]\n str r2, [sp, #0]\n"
 +
 +    "1:\n"
-+    NAM_CONV_QUAD_INIT_4X2("vmov r0, s6\n", "vmov s6, r0\n")
++    NAM_CONV_QUAD_INIT_SMLAW("vmov r0, s6\n", "vmov s6, r0\n")
 +
 +    "vmov r0, s2\n"
 +    "vmov r1, s3\n  vmov s5, r1\n"
@@ -1601,9 +1751,75 @@ index 33af67a..798a6a2 100644
 +  );
 +}
 +
-+// Branch-free, zero-stall 4x2 low-reg layer1x1 + QADD16 residual (res_rshift == 0).
++// Fast-path 4x2 layer1x1 + QADD16 residual with constant shift=13 (rs0 == rs1 == 13).
 +__attribute__((section(".itcmram_text"), noinline, naked))
-+void l1x1_op_fused_qadd16(const L1x1OpArgs* args)
++void l1x1_op_fused_qadd16_c13(const L1x1OpArgs* args)
++{
++  asm volatile(
++    "push {r4-r11, lr}\n"
++
++    "ldr r2, [r0, #0]\n  vmov s0, r2\n" // w_base
++    "ldr r2, [r0, #4]\n  vmov s1, r2\n" // z_q_ptr
++    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_ptr
++    "ldr r2, [r0, #32]\n vmov s3, r2\n" // quad_rem
++    "ldr r2, [r0, #12]\n vmov s4, r2\n" // lb0
++    "ldr r2, [r0, #16]\n vmov s5, r2\n" // lb1
++
++    "1:\n"
++    "vmov r0, s0\n"
++    "vmov r1, s1\n"
++    "vmov r6, s4\n"
++    "ldr  r2, [r0, #0]\n"
++    "mov  r7, r6\n"
++    "ldr  r3, [r0, #4]\n"
++    "mov  r8, r6\n"
++    "ldr  r4, [r1, #0]\n"
++    "mov  r9, r6\n"
++    "ldr  r5, [r1, #16]\n"
++    "vmov r10, s5\n"
++    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
++    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_FINISH
++    "add  r1, r1, #64\n  vmov s1, r1\n"
++
++    "vmov r1, s2\n"
++    "ldr  r3, [r1, #0]\n"
++    "ssat r6,  #16, r6,  asr #13\n"
++    "ssat r10, #16, r10, asr #13\n"
++    "pkhbt r4, r6, r10, lsl #16\n"
++    "ssat r7,  #16, r7,  asr #13\n"
++    "qadd16 r4, r3, r4\n"
++    "ldr  r3, [r1, #16]\n"
++    "ssat r11, #16, r11, asr #13\n"
++    "str  r4, [r1, #0]\n"
++    "pkhbt r5, r7, r11, lsl #16\n"
++    "ssat r8,  #16, r8,  asr #13\n"
++    "qadd16 r5, r3, r5\n"
++    "ldr  r3, [r1, #32]\n"
++    "ssat r12, #16, r12, asr #13\n"
++    "str  r5, [r1, #16]\n"
++    "pkhbt r4, r8, r12, lsl #16\n"
++    "ssat r9,  #16, r9,  asr #13\n"
++    "qadd16 r4, r3, r4\n"
++    "ldr  r3, [r1, #48]\n"
++    "ssat lr,  #16, lr,  asr #13\n"
++    "str  r4, [r1, #32]\n"
++    "pkhbt r5, r9, lr,  lsl #16\n"
++    "qadd16 r5, r3, r5\n"
++    "vmov r0, s3\n"
++    "str  r5, [r1, #48]\n"
++
++    "add  r1, r1, #64\n  vmov s2, r1\n"
++    "subs r0, r0, #1\n   vmov s3, r0\n"
++    "bne.w 1b\n"
++
++    "pop {r4-r11, pc}\n"
++  );
++}
++
++// Fallback 4x2 layer1x1 + QADD16 residual with variable shifts.
++__attribute__((section(".itcmram_text"), noinline, naked))
++void l1x1_op_fused_qadd16_var(const L1x1OpArgs* args)
 +{
 +  asm volatile(
 +    "push {r4-r11, lr}\n"
@@ -1618,10 +1834,18 @@ index 33af67a..798a6a2 100644
 +    "ldr r2, [r0, #24]\n vmov s7, r2\n" // rs1
 +
 +    "1:\n"
-+    "vmov r6,  s4\n  mov r7,  r6\n  mov r8,  r6\n  mov r9, r6\n"
-+    "vmov r10, s5\n  mov r11, r10\n mov r12, r10\n mov lr, r10\n"
-+    "vmov r0, s0\n  vmov r1, s1\n"
-+    NAM_SMLAD_TAP_4X2_PRELOAD
++    "vmov r0, s0\n"
++    "vmov r1, s1\n"
++    "vmov r6, s4\n"
++    "ldr  r2, [r0, #0]\n"
++    "mov  r7, r6\n"
++    "ldr  r3, [r0, #4]\n"
++    "mov  r8, r6\n"
++    "ldr  r4, [r1, #0]\n"
++    "mov  r9, r6\n"
++    "ldr  r5, [r1, #16]\n"
++    "vmov r10, s5\n"
++    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
 +    NAM_SMLAD_TAP_4X2_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
@@ -1679,10 +1903,18 @@ index 33af67a..798a6a2 100644
 +    "ldr r2, [r0, #28]\n vmov s8, r2\n"
 +
 +    "1:\n"
-+    "vmov r6,  s4\n  mov r7,  r6\n  mov r8,  r6\n  mov r9, r6\n"
-+    "vmov r10, s5\n  mov r11, r10\n mov r12, r10\n mov lr, r10\n"
-+    "vmov r0, s0\n  vmov r1, s1\n"
-+    NAM_SMLAD_TAP_4X2_PRELOAD
++    "vmov r0, s0\n"
++    "vmov r1, s1\n"
++    "vmov r6, s4\n"
++    "ldr  r2, [r0, #0]\n"
++    "mov  r7, r6\n"
++    "ldr  r3, [r0, #4]\n"
++    "mov  r8, r6\n"
++    "ldr  r4, [r1, #0]\n"
++    "mov  r9, r6\n"
++    "ldr  r5, [r1, #16]\n"
++    "vmov r10, s5\n"
++    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
 +    NAM_SMLAD_TAP_4X2_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
@@ -1757,7 +1989,9 @@ index 33af67a..798a6a2 100644
 +#undef NAM_SMLAD_TAP_4X2_FINISH
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K6
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K15
-+#undef NAM_CONV_QUAD_INIT_4X2
++#undef NAM_CONV_QUAD_INIT_SMLAW
++#undef NAM_CONV_QUAD_INIT_SMLAW_K6
++#undef NAM_CONV_EPILOGUE_4X2_C12
 +#undef NAM_CONV_LEAKY_AND_ZQ_4X2_MID
 +#undef NAM_CONV_HEAD_ACCUM_4X2_MID
 +
@@ -1774,16 +2008,16 @@ index 33af67a..798a6a2 100644
 +    const int f0 = q * 4;
 +    const size_t f_word_off = static_cast<size_t>(f0) * 4u;
 +    int32_t a0[4] = {
-+      args->cb0 + args->mw0 * args->xq[f0],
-+      args->cb0 + args->mw0 * args->xq[f0 + 1],
-+      args->cb0 + args->mw0 * args->xq[f0 + 2],
-+      args->cb0 + args->mw0 * args->xq[f0 + 3],
++      smlaw_op(args->mw0, args->xq[f0], args->cb0),
++      smlaw_op(args->mw0, args->xq[f0 + 1], args->cb0),
++      smlaw_op(args->mw0, args->xq[f0 + 2], args->cb0),
++      smlaw_op(args->mw0, args->xq[f0 + 3], args->cb0),
 +    };
 +    int32_t a1[4] = {
-+      args->cb1 + args->mw1 * args->xq[f0],
-+      args->cb1 + args->mw1 * args->xq[f0 + 1],
-+      args->cb1 + args->mw1 * args->xq[f0 + 2],
-+      args->cb1 + args->mw1 * args->xq[f0 + 3],
++      smlaw_op(args->mw1, args->xq[f0], args->cb1),
++      smlaw_op(args->mw1, args->xq[f0 + 1], args->cb1),
++      smlaw_op(args->mw1, args->xq[f0 + 2], args->cb1),
++      smlaw_op(args->mw1, args->xq[f0 + 3], args->cb1),
 +    };
 +    const uint32_t* w = args->w;
 +    for (int k = 0; k < K; ++k)
@@ -1818,9 +2052,10 @@ index 33af67a..798a6a2 100644
 +  }
 +}
 +
-+inline void conv_op_k6_mid(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
++inline void conv_op_k6_mid_c12(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
 +inline void conv_op_k6_edge(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
-+inline void conv_op_k15_mid(const ConvOpArgs* args) { conv_op_fused_portable<15>(args); }
++inline void conv_op_k15_mid_c12(const ConvOpArgs* args) { conv_op_fused_portable<15>(args); }
++inline void conv_op_k15_mid_var(const ConvOpArgs* args) { conv_op_fused_portable<15>(args); }
 +
 +inline void l1x1_op_fused_portable(const L1x1OpArgs* args)
 +{
@@ -1862,7 +2097,8 @@ index 33af67a..798a6a2 100644
 +  }
 +}
 +
-+inline void l1x1_op_fused_qadd16(const L1x1OpArgs* args) { l1x1_op_fused_portable(args); }
++inline void l1x1_op_fused_qadd16_c13(const L1x1OpArgs* args) { l1x1_op_fused_portable(args); }
++inline void l1x1_op_fused_qadd16_var(const L1x1OpArgs* args) { l1x1_op_fused_portable(args); }
 +inline void l1x1_op_fused_shift(const L1x1OpArgs* args) { l1x1_op_fused_portable(args); }
 +
 +inline int32_t head_dot64_smlad(const uint32_t* hw, const uint32_t* hk)
@@ -2161,10 +2397,15 @@ index 33af67a..798a6a2 100644
 +
 +    const double R_in = std::ldexp(1.0, 15 - Q_in[li]);
 +    const double S_in = std::ldexp(1.0, Q_in[li]);
++    const double S_z_conv = std::ldexp(1.0, Q_z[li]);
 +    QL.head_rshift = static_cast<int8_t>(Q_z[li] - Q_head);
 +
 +    // Quantize conv_w per output channel and pack in (o_pair, k, p, {w0,w1}) order.
++    // Prefer constant shift = 12 (continuous weight scaling) when both channels in
++    // a pair fit safely so the ARMv7E-M fast path fuses ASR+SSAT into 1-cycle
++    // `ssat ..., asr #12`.
 +    std::array<std::vector<int16_t>, 8> cw_q;
++    double sw_max_ch[8];
 +    for (int o = 0; o < 8; ++o)
 +    {
 +      cw_q[o].resize(static_cast<size_t>(K) * 8u);
@@ -2180,26 +2421,48 @@ index 33af67a..798a6a2 100644
 +        }
 +      }
 +      const double max_term = l1 * R_in + std::fabs(cb[o]) + std::fabs(mw[o]) * 2.0;
-+      const double sw_max = std::min({32767.0 / max_abs, 52000.0 / l1, 1.8e9 / (std::max(max_term, 1e-9) * S_in)});
-+      double sw = floor_pow2(sw_max);
-+      int Q_w = static_cast<int>(std::lround(std::log2(sw)));
-+      int rs = Q_w + Q_in[li] - Q_z[li];
-+      if (rs < 0)
++      sw_max_ch[o] = std::min({32767.0 / max_abs, 52000.0 / l1, 1.8e9 / (std::max(max_term, 1e-9) * S_in)});
++    }
++
++    const double sw_c12 = std::ldexp(1.0, 12) * S_z_conv / S_in;
++    for (int op = 0; op < 4; ++op)
++    {
++      const int o0 = op * 2;
++      const int o1 = o0 + 1;
++      const bool pair_c12 = (sw_c12 <= sw_max_ch[o0]) && (sw_c12 <= sw_max_ch[o1]);
++      for (int o : {o0, o1})
 +      {
-+        Q_w -= rs;
-+        sw = std::ldexp(1.0, Q_w);
-+        rs = 0;
++        double sw;
++        int rs;
++        if (pair_c12)
++        {
++          sw = sw_c12;
++          rs = 12;
++        }
++        else
++        {
++          sw = floor_pow2(sw_max_ch[o]);
++          int Q_w = static_cast<int>(std::lround(std::log2(sw)));
++          rs = Q_w + Q_in[li] - Q_z[li];
++          if (rs < 0)
++          {
++            Q_w -= rs;
++            sw = std::ldexp(1.0, Q_w);
++            rs = 0;
++          }
++        }
++        QL.conv_rshift[o] = static_cast<int8_t>(rs);
++
++        const double acc_scale = sw * S_in;
++        for (int k = 0; k < K; ++k)
++          for (int c = 0; c < 8; ++c)
++            cw_q[o][static_cast<size_t>(k) * 8u + c] =
++              static_cast<int16_t>(std::llround(cw[(o * 8 + c) * K + k] * sw));
++
++        QL.conv_b[o] = static_cast<int32_t>(std::llround(static_cast<double>(cb[o]) * acc_scale));
++        // Scaled by 2x for 1-cycle ARMv7E-M SMLAWB/SMLAWT: ((mw_x2 * xq_q15) >> 16).
++        QL.mixin_w[o] = static_cast<int32_t>(std::llround(static_cast<double>(mw[o]) * acc_scale * 2.0));
 +      }
-+      QL.conv_rshift[o] = static_cast<int8_t>(rs);
-+
-+      const double acc_scale = sw * S_in;
-+      for (int k = 0; k < K; ++k)
-+        for (int c = 0; c < 8; ++c)
-+          cw_q[o][static_cast<size_t>(k) * 8u + c] =
-+            static_cast<int16_t>(std::llround(cw[(o * 8 + c) * K + k] * sw));
-+
-+      QL.conv_b[o] = static_cast<int32_t>(std::llround(static_cast<double>(cb[o]) * acc_scale));
-+      QL.mixin_w[o] = static_cast<int32_t>(std::llround(static_cast<double>(mw[o]) * acc_scale / 32768.0));
 +    }
 +
 +    // Pack conv_w: for op=0..3, k=0..K-1, p=0..3: w0, w1
@@ -2223,8 +2486,10 @@ index 33af67a..798a6a2 100644
 +      QL.res_rshift = static_cast<int8_t>(Q_in[li] - Q_in[li + 1]);
 +      const double R_z = std::ldexp(1.0, 15 - Q_z[li]);
 +      const double S_z = std::ldexp(1.0, Q_z[li]);
++      const double S_in_next = std::ldexp(1.0, Q_in[li + 1]);
 +
 +      int16_t lw_q[8][8];
++      double sl_max_ch[8];
 +      for (int o = 0; o < 8; ++o)
 +      {
 +        double max_abs = 1e-12;
@@ -2236,27 +2501,47 @@ index 33af67a..798a6a2 100644
 +          l1 += v;
 +        }
 +        const double max_term = l1 * R_z + std::fabs(lb[o]);
-+        const double sl_max = std::min({32767.0 / max_abs, 52000.0 / l1, 1.8e9 / (std::max(max_term, 1e-9) * S_z)});
-+        double sl = floor_pow2(sl_max);
-+        int Q_l = static_cast<int>(std::lround(std::log2(sl)));
-+        int rs = Q_l + Q_z[li] - Q_in[li + 1];
-+        if (rs < 0)
++        sl_max_ch[o] = std::min({32767.0 / max_abs, 52000.0 / l1, 1.8e9 / (std::max(max_term, 1e-9) * S_z)});
++      }
++
++      const double sl_c13 = std::ldexp(1.0, 13) * S_in_next / S_z;
++      for (int op = 0; op < 4; ++op)
++      {
++        const int o0 = op * 2;
++        const int o1 = o0 + 1;
++        const bool pair_c13 = (sl_c13 <= sl_max_ch[o0]) && (sl_c13 <= sl_max_ch[o1]);
++        for (int o : {o0, o1})
 +        {
-+          Q_l -= rs;
-+          sl = std::ldexp(1.0, Q_l);
-+          rs = 0;
++          double sl;
++          int rs;
++          if (pair_c13)
++          {
++            sl = sl_c13;
++            rs = 13;
++          }
++          else
++          {
++            sl = floor_pow2(sl_max_ch[o]);
++            int Q_l = static_cast<int>(std::lround(std::log2(sl)));
++            rs = Q_l + Q_z[li] - Q_in[li + 1];
++            if (rs < 0)
++            {
++              Q_l -= rs;
++              sl = std::ldexp(1.0, Q_l);
++              rs = 0;
++            }
++          }
++          QL.l1x1_rshift[o] = static_cast<int8_t>(rs);
++          const double acc1_scale = sl * S_z;
++          for (int c = 0; c < 8; ++c)
++            lw_q[o][c] = static_cast<int16_t>(std::llround(lw[o * 8 + c] * sl));
++          QL.l1x1_b[o] = static_cast<int32_t>(std::llround(static_cast<double>(lb[o]) * acc1_scale));
 +        }
-+        QL.l1x1_rshift[o] = static_cast<int8_t>(rs);
-+        const double acc1_scale = sl * S_z;
-+        for (int c = 0; c < 8; ++c)
-+          lw_q[o][c] = static_cast<int16_t>(std::llround(lw[o * 8 + c] * sl));
-+        QL.l1x1_b[o] = static_cast<int32_t>(std::llround(static_cast<double>(lb[o]) * acc1_scale));
 +      }
 +
 +      uint32_t* ldst = QL.l1x1_w.data();
 +      for (int op = 0; op < 4; ++op)
-       {
--        L.l1x1_w[j * Channels + i] = take();
++      {
 +        const int o0 = op * 2;
 +        const int o1 = o0 + 1;
 +        for (int p = 0; p < 4; ++p)
@@ -2264,16 +2549,10 @@ index 33af67a..798a6a2 100644
 +          *ldst++ = pack_i16(lw_q[o0][p * 2], lw_q[o0][p * 2 + 1]);
 +          *ldst++ = pack_i16(lw_q[o1][p * 2], lw_q[o1][p * 2 + 1]);
 +        }
-       }
-     }
--    for (int i = 0; i < Channels; i++)
--      L.l1x1_b[i] = take();
-   }
- 
--  // Head rechannel: Bottleneck -> 1, kernel=16, bias.
--  // Read order: for i in 1: for j in Bottleneck: for k in 16.
--  // Store at _head_w[k][j] (row=0 since out=1, column-major => just Channels floats per tap).
--  for (int j = 0; j < Channels; j++)
++      }
++    }
++  }
++
 +  // Head conv (16x8 -> 1) quantized to packed int16 for SMLAD dot product.
 +  const float* hw_src = weights + pos;
 +  const float head_b = hw_src[8 * kHeadKernelSize];
@@ -2281,8 +2560,7 @@ index 33af67a..798a6a2 100644
 +  double max_hw = 1e-12;
 +  double l1_hw = 1e-12;
 +  for (int i = 0; i < 8 * kHeadKernelSize; ++i)
-   {
--    for (int k = 0; k < kHeadKernelSize; k++)
++  {
 +    const double v = std::fabs(hw_src[i]);
 +    max_hw = std::max(max_hw, v);
 +    l1_hw += v;
@@ -2669,9 +2947,16 @@ index 33af67a..798a6a2 100644
 -        zf[1] = a1;
 -        zf[2] = a2;
 +        if constexpr (!IsFirst && !IsLast)
-+          conv_op_k6_mid(&cargs);
++        {
++          if (__builtin_expect(cargs.rs0 == 12 && cargs.rs1 == 12, 1))
++            conv_op_k6_mid_c12(&cargs);
++          else
++            conv_op_k6_edge(&cargs);
++        }
 +        else
++        {
 +          conv_op_k6_edge(&cargs);
++        }
        }
 -    }
 -
@@ -2700,7 +2985,10 @@ index 33af67a..798a6a2 100644
 -        zf[0] = a0;
 -        zf[1] = a1;
 -        zf[2] = a2;
-+        conv_op_k15_mid(&cargs);
++        if (__builtin_expect(cargs.rs0 == 12 && cargs.rs1 == 12, 1))
++          conv_op_k15_mid_c12(&cargs);
++        else
++          conv_op_k15_mid_var(&cargs);
        }
      }
  
@@ -2744,7 +3032,14 @@ index 33af67a..798a6a2 100644
 -      // Write/accumulate directly into _head_history at the current ring slot.
 -      float* hslot = &_head_history[static_cast<size_t>(head_wp + f) * 3];
 -      if constexpr (IsFirst)
--      {
++      // 4 fused calls cover all num_quads (48 frames = 12 quads) for layer1x1 + QADD16 residual.
++      L1x1OpArgs largs;
++      largs.z_q = _z_q_ptr;
++      largs.res_rshift = L.res_rshift;
++      largs.num_quads = num_quads;
++      const bool fast_qadd = (L.res_rshift == 0);
++      for (int op = 0; op < 4; ++op)
+       {
 -        hslot[0] = a0;
 -        hslot[1] = a1;
 -        hslot[2] = a2;
@@ -2757,14 +3052,7 @@ index 33af67a..798a6a2 100644
 -      }
 -      // layer1x1 residual (elided on the final layer: its output is dead).
 -      if constexpr (!IsLast)
-+      // 4 fused calls cover all num_quads (48 frames = 12 quads) for layer1x1 + QADD16 residual.
-+      L1x1OpArgs largs;
-+      largs.z_q = _z_q_ptr;
-+      largs.res_rshift = L.res_rshift;
-+      largs.num_quads = num_quads;
-+      const bool fast_qadd = (L.res_rshift == 0);
-+      for (int op = 0; op < 4; ++op)
-       {
+-      {
 -        float* lin = &_layer_in[static_cast<size_t>(f) * 3];
 -        lin[0] += lb0 + lw00 * a0 + lw10 * a1 + lw20 * a2;
 -        lin[1] += lb1 + lw01 * a0 + lw11 * a1 + lw21 * a2;
@@ -2778,9 +3066,16 @@ index 33af67a..798a6a2 100644
 +        largs.rs0 = L.l1x1_rshift[o0];
 +        largs.rs1 = L.l1x1_rshift[o1];
 +        if (fast_qadd)
-+          l1x1_op_fused_qadd16(&largs);
++        {
++          if (__builtin_expect(largs.rs0 == 13 && largs.rs1 == 13, 1))
++            l1x1_op_fused_qadd16_c13(&largs);
++          else
++            l1x1_op_fused_qadd16_var(&largs);
++        }
 +        else
++        {
 +          l1x1_op_fused_shift(&largs);
++        }
        }
      }
    }
@@ -2849,7 +3144,7 @@ index 33af67a..798a6a2 100644
 -      constexpr int T = 4;
 -      const int nF4 = (num_frames / T) * T;
 +    const size_t f_word_off = static_cast<size_t>(f) * kWordsPerFrame;
-+    const int32_t xf = xq[f];
++    const int16_t xf = xq[f];
 +    uint32_t z_q[4];
  
 -      for (int f = 0; f < nF4; f += T)
@@ -2857,8 +3152,8 @@ index 33af67a..798a6a2 100644
 +    {
 +      const int o0 = op * 2;
 +      const int o1 = o0 + 1;
-+      int32_t a0 = L.conv_b[o0] + L.mixin_w[o0] * xf;
-+      int32_t a1 = L.conv_b[o1] + L.mixin_w[o1] * xf;
++      int32_t a0 = smlaw_op(L.mixin_w[o0], xf, L.conv_b[o0]);
++      int32_t a1 = smlaw_op(L.mixin_w[o1], xf, L.conv_b[o1]);
 +      const uint32_t* w = L.conv_w + static_cast<size_t>(op) * (static_cast<size_t>(K) * 8u);
 +      for (int k = 0; k < K; ++k)
        {
@@ -3049,7 +3344,7 @@ index 33af67a..798a6a2 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,55 +2440,78 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,55 +2740,78 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
  
@@ -3162,7 +3457,7 @@ index 33af67a..798a6a2 100644
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
  // -----------------------------------------------------------------------------
-@@ -814,11 +2521,7 @@ struct A2FastConfig : public ModelConfig
+@@ -814,11 +2821,7 @@ struct A2FastConfig : public ModelConfig
  
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
@@ -3175,7 +3470,7 @@ index 33af67a..798a6a2 100644
    }
  };
  
-@@ -873,23 +2576,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+@@ -873,23 +2876,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -3199,7 +3494,7 @@ index 33af67a..798a6a2 100644
    if (config.value("in_channels", 1) != 1)
      return false;
  
-@@ -907,7 +2605,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -907,7 +2905,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
  
@@ -3207,7 +3502,7 @@ index 33af67a..798a6a2 100644
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +2614,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +2914,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3215,7 +3510,7 @@ index 33af67a..798a6a2 100644
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +2623,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +2923,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3223,7 +3518,7 @@ index 33af67a..798a6a2 100644
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +2634,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +2934,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3231,7 +3526,7 @@ index 33af67a..798a6a2 100644
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +2641,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +2941,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3239,7 +3534,7 @@ index 33af67a..798a6a2 100644
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +2648,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +2948,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3252,7 +3547,7 @@ index 33af67a..798a6a2 100644
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +2660,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +2960,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
  
@@ -3260,7 +3555,7 @@ index 33af67a..798a6a2 100644
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +2670,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +2970,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
  
@@ -3268,7 +3563,7 @@ index 33af67a..798a6a2 100644
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +2677,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +2977,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3282,7 +3577,7 @@ index 33af67a..798a6a2 100644
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +2697,39 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +2997,39 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
