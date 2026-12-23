@@ -78,6 +78,10 @@ C_DEFS = \
   -DARM_TABLE_BITREVIDX_FLT_64 \
   -DARM_TABLE_TWIDDLECOEF_RFFT_F32_128
 
+# Keep the previous K6 schedule available for on-board comparisons.
+A2_K6_PAIRED ?= 1
+C_DEFS += -DNAM_A2_K6_PAIRED=$(A2_K6_PAIRED)
+
 # Optional nano-only build: make A2_NANO_ONLY=1
 A2_NANO_ONLY ?= 0
 ifeq ($(A2_NANO_ONLY),1)
@@ -88,6 +92,8 @@ endif
 AUDIO_DIAGNOSTICS ?= 0
 ifeq ($(AUDIO_DIAGNOSTICS),1)
 C_DEFS += -DNAM_ENABLE_AUDIO_DIAGNOSTICS=1
+LDFLAGS += -Wl,--wrap=HAL_DMA_IRQHandler
+CPP_SOURCES += IrBenchmark.cpp
 endif
 
 C_SOURCES += \

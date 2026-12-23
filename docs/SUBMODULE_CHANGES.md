@@ -63,18 +63,75 @@ for zero-copy weight loading from memory-mapped flash. Both three-channel A2 nan
 and eight-channel A2 standard models are accepted (unless `NAM_A2_NANO_ONLY` is set).
 
 For STM32H750 Cortex-M7 realtime performance:
-- Compact circular + tail-mirror ring buffers (`NAM_A2_RING_MODE == 2`) reduce the
-  history arena by ~34% versus power-of-2 sizing (~102 KB for A2 nano, ~136 KB for
-  int16 A2 standard).
-- Hot inference kernels run from zero-wait-state 480 MHz ITCM (`.itcmram_text`)
-  and hot weights/working buffers/small-layer histories use a 64 KB DTCM pool
-  (`.dtcmram_bss`).
-- Full eight-channel A2 (`Channels == 8`) exceeds Cortex-M7's single-issue FP32
-  FPU ceiling (562.2 MMAC/s > 480 MMAC/s at 48 kHz), so when `NAM_ENABLE_A2_INT16`
-  is enabled it uses an ARMv7E-M `SMLAD` int16 SIMD engine (2 MACs/cycle =
-  960 MMAC/s) with load-time per-layer range calibration, overflow-safe
-  power-of-2 weight quantization, and hand-scheduled 4-frame × 2-output Thumb-2
-  kernels.
+- A2 Nano uses compact rings with a tail mirror. Full A2 keeps a linear
+  prefix for ten layers with up to 35 frames of lookback. The 15-tap layer
+  with dilation 13 uses a fully mirrored ring. These layouts keep the taps
+  contiguous for the unrolled 15-tap kernels. Other layers retain the tail
+  mirror. Each residual writes straight into the next layer's history.
+- Hot inference runs in ITCM. The 100 KiB DTCM pool holds full A2 layer
+  metadata, weights, scratch buffers and short histories. At 48 frames the
+  three dilation-239 histories use the heap. Reset rewinds the workspace to
+  the end of the persistent weights. A second simultaneous model uses heap
+  storage. The linker leaves 28 KiB of DTCM for the stack.
+- The eight-channel path uses packed int16 SMLAD operations. Layers with
+  compatible scales can combine head contributions with SHADD16. This changes
+  rounding relative to independent shifts. The 48-frame 1×1 fast path handles
+  shift-13 weights and unshifted residuals. Other shifts and block sizes retain
+  their fallback paths. K6 has specialised head shifts of 3, 4 and 5.
+- All eight K6 kernels use the same four-frame, two-output inner loop.
+  The default schedule loads the two packed weights with one LDRD, keeps
+  the weight base fixed across six taps, and preloads the next history
+  word or signed tap delta while finishing the current pair. The packed
+  layout and accumulation order are unchanged. The previous single-load
+  schedule remains available with `A2_K6_PAIRED=0`.
+
+#### Testing and timing full A2
+
+Run `tests/test_a2_int16.sh` after applying the submodule patches. It uses
+the eight-channel submodels from the two root NAM files and also checks the
+diagnostic FIR against the FFT. The bundled binary models are Nano.
+
+Use a separate build directory for each configuration. Changing make variables
+alone does not force the existing objects to rebuild.
+
+```sh
+make -j3 BUILD_DIR=build/diagnostics AUDIO_DIAGNOSTICS=1
+python3 tests/check_a2_arm.py build/diagnostics/NamPlatform.elf
+make -j3 BUILD_DIR=build/k6-single AUDIO_DIAGNOSTICS=1 A2_K6_PAIRED=0
+python3 tests/check_a2_arm.py build/k6-single/NamPlatform.elf
+```
+
+Create the parent `build` directory first if needed. The optional ARM check
+requires Python packages `unicorn` 2.x and `pyelftools`. It checks numerical
+results in emulation, including K6 ring wraps, short blocks, first and last
+layers, variable shifts and both merged head modes. Measure cycles on the
+board with an eight-channel preset.
+
+The diagnostic build times both K6 schedules on the board at boot. The
+`K6 cycles/layer` line gives single-load (LDR) and paired-load (LDRD) cycles
+in that order. Lower is better. Each pair is the best of eight warm runs
+in alternating order, using the same four-output-pair kernel without a
+head update, with a private destination. The first K6 history in DTCM
+and the first on the heap are tested separately. Zero indicates an absent
+memory placement. Check for `match=yes`. The `live` field identifies the
+compiled schedule. The benchmark never switches it automatically.
+Compare live IRQ p99 and max on the same preset across the two builds
+before drawing conclusions about callback headroom.
+
+The boot A2 profile includes the unrolled residual time (`q`) and shifted
+layer time (`p1`) within `l1`. The `fl` field measures head reduction,
+`rg` measures history maintenance and `free` reports unused DTCM pool bytes.
+A separate boot test compares the active IR on the FFT and Q15 FIR paths over
+64 warm blocks of deterministic noise at half scale. Both use a one-block
+delay. Live audio always uses the FFT path.
+
+The live report includes the callback peak, the enclosing audio DMA handler
+peak and elapsed timer time between reports. The handler includes libDaisy
+format conversion. The 90% warning uses this longer measurement. Cumulative
+`over` counts handlers that took at least one block period, `gaps` counts
+intervals longer than 1.5 periods and `skipped` counts silenced backoff
+blocks. A gap alone cannot establish sample loss. Percentiles use batches of
+1,000 live handler measurements excluding backoff blocks.
 
 During an update, verify that the direct factory creates the same optimized model
 as the JSON factory, test block-size invariance (1, 7, 48), and verify both A2

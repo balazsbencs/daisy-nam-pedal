@@ -26,19 +26,20 @@ make_fixture() {
 make_fixture NeuralAmpModelerCore NeuralAmpModelerCore.patch
 make_fixture nam-binary-loader nam-binary-loader.patch
 make_fixture third_party/DaisySP DaisySP.patch
+make_fixture third_party/libDaisy libDaisy.patch
 
 mv "$TMP/patches/submodules/DaisySP.patch" "$TMP/DaisySP.patch.saved"
 if "$TMP/tools/apply_submodule_patches.sh" >"$TMP/out" 2>"$TMP/err"; then
     echo "expected missing patch preflight to fail" >&2
     exit 1
 fi
-for path in NeuralAmpModelerCore nam-binary-loader third_party/DaisySP; do
+for path in NeuralAmpModelerCore nam-binary-loader third_party/DaisySP third_party/libDaisy; do
     test "$(cat "$TMP/$path/value.txt")" = original
 done
 mv "$TMP/DaisySP.patch.saved" "$TMP/patches/submodules/DaisySP.patch"
 
 "$TMP/tools/apply_submodule_patches.sh"
-for path in NeuralAmpModelerCore nam-binary-loader third_party/DaisySP; do
+for path in NeuralAmpModelerCore nam-binary-loader third_party/DaisySP third_party/libDaisy; do
     test "$(cat "$TMP/$path/value.txt")" = patched
 done
 
