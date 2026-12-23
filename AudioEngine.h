@@ -82,8 +82,9 @@ public:
     bool HasModel() const { return active_model_.load() != nullptr; }
 
 #if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS
-    uint32_t ConsumeMaxNamCycles() { uint32_t v = diag_nam_max_cyc_; diag_nam_max_cyc_ = 0; return v; }
-    uint32_t ConsumeMaxIrCycles()  { uint32_t v = diag_ir_max_cyc_;  diag_ir_max_cyc_  = 0; return v; }
+    uint32_t  ConsumeMaxNamCycles() { uint32_t v = diag_nam_max_cyc_; diag_nam_max_cyc_ = 0; return v; }
+    uint32_t  ConsumeMaxIrCycles()  { uint32_t v = diag_ir_max_cyc_;  diag_ir_max_cyc_  = 0; return v; }
+    nam::DSP* ActiveModel() const   { return active_model_.load(); }
 #endif
 
 private:

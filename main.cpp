@@ -122,9 +122,14 @@ static uint8_t              ir_count = 0;
 static Ui::EditState edit_state     = {};
 static uint8_t       edit_preset_idx = 0;
 
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+extern "C" void nam_a2_run_substage_bench(void* dsp, char* out_buf, size_t out_cap);
+#endif
+
 // ---------------------------------------------------------------------------
-// Audio callback — runs every 1 ms, must be deterministic
+// Audio callback — runs every 1 ms, must be deterministic (placed in ITCM)
 // ---------------------------------------------------------------------------
+__attribute__((section(".itcmram_text")))
 static void AudioCallback(AudioHandle::InputBuffer  in,
                           AudioHandle::OutputBuffer out,
                           size_t                    frames)
@@ -140,21 +145,12 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
     // never dropped by main-loop/display stalls. Runs before any early return.
     controls.PollEncodersIsr();
 
-    float mono_in[hw::AUDIO_BLOCK_SIZE];
-    float mono_out[hw::AUDIO_BLOCK_SIZE];
-    for (size_t i = 0; i < frames; ++i)
-    {
-        mono_in[i] = in[0][i];
-#if NAM_ENABLE_AUDIO_DIAGNOSTICS
-        float magnitude = mono_in[i] < 0.0f ? -mono_in[i] : mono_in[i];
-        if(magnitude > diag_input_peak)
-            diag_input_peak = magnitude;
-#endif
-    }
+    const float* mono_in = in[0];
+    float*       mono_out = out[0];
 
     // Tuner mode: feed the detector the dry input and mute the outputs. Skip
     // the entire amp/effects path.
-    if (tuner_active)
+    if (__builtin_expect(tuner_active, 0))
     {
         tuner_detector.PushAudioBlock(mono_in, frames);
         for (size_t i = 0; i < frames; ++i)
@@ -220,7 +216,7 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
         else
         {
             audio_engine.Process(mono_in, mono_out, frames);
-            if ((DWT->CYCCNT - t0) > 470000u)
+            if ((DWT->CYCCNT - t0) > 475000u)
                 diag_backoff = 4;
         }
 #else
@@ -228,9 +224,13 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
 #endif
     }
 
+    float* out1 = out[1];
     for (size_t i = 0; i < frames; ++i)
     {
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        float in_mag = mono_in[i] < 0.0f ? -mono_in[i] : mono_in[i];
+        if (in_mag > diag_input_peak)
+            diag_input_peak = in_mag;
         float output_magnitude = mono_out[i] < 0.0f ? -mono_out[i] : mono_out[i];
         float diff = mono_out[i] - mono_in[i];
         float diff_magnitude = diff < 0.0f ? -diff : diff;
@@ -239,7 +239,7 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
         if(diff_magnitude > diag_diff_peak)
             diag_diff_peak = diff_magnitude;
 #endif
-        out[0][i] = out[1][i] = mono_out[i];
+        out1[i] = mono_out[i];
     }
 
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
@@ -461,6 +461,7 @@ int main()
         if constexpr (kDisableIrForTiming)
             delete audio_engine.SwapIR(nullptr);
         daisy_seed.PrintLine("Preset 0 loaded.");
+        System::Delay(50);
         if constexpr (kDisableIrForTiming)
             daisy_seed.PrintLine("IR disabled for NAM+EQ timing probe.");
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
@@ -483,6 +484,13 @@ int main()
                     static_cast<double>(btot) / 480000.0,
                     static_cast<double>(bnam) / 480000.0,
                     static_cast<double>(bir) / 480000.0);
+                System::Delay(50);
+            }
+            char a2_buf[128] = {};
+            nam_a2_run_substage_bench(audio_engine.ActiveModel(), a2_buf, sizeof(a2_buf));
+            if (a2_buf[0])
+            {
+                daisy_seed.PrintLine("%s", a2_buf);
                 System::Delay(50);
             }
             daisy_seed.PrintLine("Heap: sram=%luK sdram=%luK",
