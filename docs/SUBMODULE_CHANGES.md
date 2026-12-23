@@ -79,11 +79,20 @@ For STM32H750 Cortex-M7 realtime performance:
   shift-13 weights and unshifted residuals. Other shifts and block sizes retain
   their fallback paths. K6 has specialised head shifts of 3, 4 and 5.
 - All eight K6 kernels use the same four-frame, two-output inner loop.
-  The default schedule loads the two packed weights with one LDRD, keeps
-  the weight base fixed across six taps, and preloads the next history
-  word or signed tap delta while finishing the current pair. The packed
-  layout and accumulation order are unchanged. The previous single-load
-  schedule remains available with `A2_K6_PAIRED=0`.
+  The default uses single loads (LDR). On a 480 MHz Daisy Seed, the
+  48-frame boot test took 12,438 cycles with LDR and 14,598 with LDRD
+  for both DTCM and heap histories. The paired schedule executed fewer
+  instructions in emulation but took more cycles on the board.
+
+Select the live K6 loop at build time with `A2_K6_SCHEDULE`. All four
+schedules use the same weights and arithmetic.
+
+| Build value | Serial label | Load order |
+|---|---|---|
+| `base` (default) | `LDR` | Original single loads with a weight pointer advance between taps |
+| `offset` | `offset` | Advance once after tap three, prepare the first history address during the input mix and interleave a weight load with each tap transition |
+| `spread` | `spread` | Same as offset, with an independent SMLAD between the second weight and second frame loads |
+| `paired` | `LDRD` | Load two packed weights at once, also selectable with `A2_K6_PAIRED=1` |
 
 #### Testing and timing full A2
 
@@ -95,10 +104,10 @@ Use a separate build directory for each configuration. Changing make variables
 alone does not force the existing objects to rebuild.
 
 ```sh
-make -j3 BUILD_DIR=build/diagnostics AUDIO_DIAGNOSTICS=1
-python3 tests/check_a2_arm.py build/diagnostics/NamPlatform.elf
-make -j3 BUILD_DIR=build/k6-single AUDIO_DIAGNOSTICS=1 A2_K6_PAIRED=0
-python3 tests/check_a2_arm.py build/k6-single/NamPlatform.elf
+for schedule in base offset spread; do
+    make -j3 BUILD_DIR=build/k6-$schedule AUDIO_DIAGNOSTICS=1 A2_K6_SCHEDULE=$schedule
+    python3 tests/check_a2_arm.py build/k6-$schedule/NamPlatform.elf
+done
 ```
 
 Create the parent `build` directory first if needed. The optional ARM check
@@ -107,14 +116,15 @@ results in emulation, including K6 ring wraps, short blocks, first and last
 layers, variable shifts and both merged head modes. Measure cycles on the
 board with an eight-channel preset.
 
-The diagnostic build times both K6 schedules on the board at boot. The
-`K6 cycles/layer` line gives single-load (LDR) and paired-load (LDRD) cycles
-in that order. Lower is better. Each pair is the best of eight warm runs
-in alternating order, using the same four-output-pair kernel without a
-head update, with a private destination. The first K6 history in DTCM
-and the first on the heap are tested separately. Zero indicates an absent
-memory placement. Check for `match=yes`. The `live` field identifies the
-compiled schedule. The benchmark never switches it automatically.
+Each diagnostic build compares all four schedules at boot. The `K6 cyc`
+line reports cycles per layer in the order `LDR/offset/spread/LDRD`.
+The `d` group uses the first DTCM history and `h` uses the first heap
+history. Zero indicates an absent memory placement. Lower is better.
+The benchmark runs the same four-output-pair kernel without a head update
+into a private buffer. It rotates the order and reports the best of eight
+warm runs per schedule. Check for `match=yes` before comparing timings.
+The `live` field identifies the compiled schedule. The benchmark never
+switches it automatically. Production includes only the selected schedule.
 Compare live IRQ p99 and max on the same preset across the two builds
 before drawing conclusions about callback headroom.
 

@@ -107,7 +107,7 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..15963ae 100644
+index 33af67a..58ba5f4 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
@@ -1336,7 +1336,7 @@ index 33af67a..15963ae 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,54 +814,3576 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,54 +814,3695 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
 
@@ -1764,10 +1764,8 @@ index 33af67a..15963ae 100644
 +#endif
 +
 +// Hand-scheduled Cortex-M7 Thumb-2 4x2 (4 frames x 2 outputs) SMLAD + QADD16 kernels.
-+// Uses LOW registers (r2, r3, r4, r5) for ALL 24 loads/tap so every single load
-+// encodes as a 16-bit Thumb LDR [r0/r1, #imm] that dual-issues cleanly with 32-bit
-+// SMLAD on Cortex-M7 (9 cycles per p = 36 cycles per 32 SMLADs, >=2 cycle load-to-use
-+// distance everywhere). Accumulators live in r6..r9 (o0 f0..3) and r10..r12,lr (o1 f0..3).
++// Single-load schedules keep r0..r5 low so each LDR can use a 16-bit encoding.
++// Accumulators live in r6..r9 (o0 f0..3) and r10..r12,lr (o1 f0..3).
 +#if NAM_A2_USE_ARM_ASM
 +
 +#define NAM_SMLAD_TAP_4X2_PRELOAD                              \
@@ -1962,6 +1960,89 @@ index 33af67a..15963ae 100644
 +  NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s8")                \
 +  NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_FINISH
 +
++// Single-load alternatives. Keep cb0 in r9 until its last SMLAWT, just
++// like cb1 in lr. That leaves r1 and the not-yet-seeded r8 available for
++// tap 0 address generation while the conditioning MACs are in flight.
++#define NAM_K6_OFFSET_INIT(LOAD, STORE)                                 \
++  LOAD                                                                  \
++  "vmov r9, s10\n vmov r3, s12\n"                                       \
++  "ldr r2, [r0]\n vmov r5, s13\n"                                       \
++  "ldr r4, [r0, #4]\n vmov lr, s11\n"                                   \
++  "adds r0, #8\n"                                                       \
++  STORE                                                                 \
++  "vmov r0, s2\n"                                                       \
++  "smlawb r6,  r3, r2, r9\n"                                            \
++  "vmov r1, s3\n"                                                       \
++  "smlawb r10, r5, r2, lr\n"                                            \
++  "vmov r8, s1\n"                                                       \
++  "smlawt r7,  r3, r2, r9\n"                                            \
++  "smlawt r11, r5, r2, lr\n"                                            \
++  "add r1, r8\n"                                                        \
++  "smlawb r8,  r3, r4, r9\n"                                            \
++  "ldr r2, [r0]\n"                                                      \
++  "smlawb r12, r5, r4, lr\n"                                            \
++  "smlawt r9,  r3, r4, r9\n"                                            \
++  "smlawt lr,  r5, r4, lr\n"                                            \
++  "ldr r4, [r1]\n"
++
++// Both variants enter with the first weight and frame in r2 and r4.
++// SPREAD separates the second weight and frame loads with an independent
++// MAC. Keep this choice at assembly time, outside the audio loop.
++#define NAM_K6_EARLY(LDR) LDR "smlad r6, r2, r4, r6\n"
++#define NAM_K6_SPREAD(LDR) "smlad r6, r2, r4, r6\n" LDR
++#define NAM_K6_LDR_PAIR(ORDER, W, X)                                    \
++  "ldr r3, [r0, #(" W " + 4)]\n"                                        \
++  ORDER("ldr r5, [r1, #(" X " + 16)]\n")                                \
++  "smlad r10, r3, r4, r10\n"                                            \
++  "ldr r4, [r1, #(" X " + 32)]\n"                                       \
++  "smlad r7,  r2, r5, r7\n"                                             \
++  "smlad r11, r3, r5, r11\n"                                            \
++  "ldr r5, [r1, #(" X " + 48)]\n"                                       \
++  "smlad r8,  r2, r4, r8\n"                                             \
++  "smlad r12, r3, r4, r12\n"
++
++#define NAM_K6_NEXT_PAIR(W, X)                                          \
++  "ldr r4, [r1, #" X "]\n"                                              \
++  "smlad r9, r2, r5, r9\n"                                              \
++  "ldr r2, [r0, #(" W ")]\n"                                            \
++  "smlad lr, r3, r5, lr\n"
++
++#define NAM_K6_LDR_TAP(ORDER, W)                                        \
++  NAM_K6_LDR_PAIR(ORDER, W, "0")                                        \
++  NAM_K6_NEXT_PAIR(W " + 8", "4")                                       \
++  NAM_K6_LDR_PAIR(ORDER, W " + 8", "4")                                 \
++  NAM_K6_NEXT_PAIR(W " + 16", "8")                                      \
++  NAM_K6_LDR_PAIR(ORDER, W " + 16", "8")                                \
++  NAM_K6_NEXT_PAIR(W " + 24", "12")                                     \
++  NAM_K6_LDR_PAIR(ORDER, W " + 24", "12")
++
++// r4 is dead after the frame 2 MACs. Fetch the signed tap delta there,
++// then interleave the next weight load before using the delta. A negative
++// delta crosses the history ring boundary without a separate code path.
++#define NAM_K6_NEXT_TAP(DELTA, W)                                       \
++  "vmov r4, " DELTA "\n"                                                \
++  "smlad r9, r2, r5, r9\n"                                              \
++  "ldr r2, [r0, #" W "]\n"                                              \
++  "add r1, r4\n"                                                        \
++  "smlad lr, r3, r5, lr\n"                                              \
++  "ldr r4, [r1]\n"
++
++// Two groups of three taps keep all weight offsets in 0..92 bytes.
++// The single rebase replaces five individual pointer advances.
++#define NAM_K6_LDR_QUAD(LOAD, STORE, ORDER)                             \
++  NAM_K6_OFFSET_INIT(LOAD, STORE)                                       \
++  NAM_K6_LDR_TAP(ORDER, "0")  NAM_K6_NEXT_TAP("s4", "32")               \
++  NAM_K6_LDR_TAP(ORDER, "32") NAM_K6_NEXT_TAP("s5", "64")               \
++  NAM_K6_LDR_TAP(ORDER, "64") "adds r0, #96\n" NAM_K6_NEXT_TAP("s6", "0") \
++  NAM_K6_LDR_TAP(ORDER, "0")  NAM_K6_NEXT_TAP("s7", "32")               \
++  NAM_K6_LDR_TAP(ORDER, "32") NAM_K6_NEXT_TAP("s8", "64")               \
++  NAM_K6_LDR_TAP(ORDER, "64")                                           \
++  "smlad r9, r2, r5, r9\n"                                              \
++  "smlad lr, r3, r5, lr\n"
++
++#define NAM_K6_OFFSET_QUAD(LOAD, STORE) NAM_K6_LDR_QUAD(LOAD, STORE, NAM_K6_EARLY)
++#define NAM_K6_SPREAD_QUAD(LOAD, STORE) NAM_K6_LDR_QUAD(LOAD, STORE, NAM_K6_SPREAD)
++
 +// K6 weights are 24 adjacent pairs of packed words per output pair.
 +// Keep r0 fixed for the entire quad. Each LDRD addresses both outputs
 +// directly, so no weight-pointer updates are needed at tap boundaries.
@@ -2018,13 +2099,19 @@ index 33af67a..15963ae 100644
 +  NAM_K6_PAIRED_TAP("128", "vmov r4, s8\n") "add r1, r1, r4\n"         \
 +  NAM_K6_PAIRED_TAP("160", "")
 +
-+#ifndef NAM_A2_K6_PAIRED
-+#define NAM_A2_K6_PAIRED 1
++#ifndef NAM_A2_K6_SCHEDULE
++#define NAM_A2_K6_SCHEDULE 0
 +#endif
-+#if NAM_A2_K6_PAIRED
++#if NAM_A2_K6_SCHEDULE == 0
++#define NAM_K6_QUAD NAM_K6_SINGLE_QUAD
++#elif NAM_A2_K6_SCHEDULE == 1
++#define NAM_K6_QUAD NAM_K6_OFFSET_QUAD
++#elif NAM_A2_K6_SCHEDULE == 2
++#define NAM_K6_QUAD NAM_K6_SPREAD_QUAD
++#elif NAM_A2_K6_SCHEDULE == 3
 +#define NAM_K6_QUAD NAM_K6_PAIRED_QUAD
 +#else
-+#define NAM_K6_QUAD NAM_K6_SINGLE_QUAD
++#error "Unsupported K6 schedule"
 +#endif
 +
 +// After storing the packed z pair, its high half can be shifted in place.
@@ -2290,24 +2377,40 @@ index 33af67a..15963ae 100644
 +  "add  sp, sp, #24\n"                                                  \
 +  "pop  {r4-r11, pc}\n"
 +
-+__attribute__((section(".itcmram_text"), noinline, naked))
-+void conv_layer_k6_c12_hnone(const ConvLayerArgs* args)
-+{
-+  asm volatile(NAM_K6_HNONE(NAM_K6_QUAD));
-+}
++// Align all timed entry points equally. Only the live schedule is linked
++// in production. In diagnostics reuse it as one of the benchmark entries.
++#define NAM_K6_DEFINE_HNONE(NAME, QUAD)                                  \
++  __attribute__((section(".itcmram_text"), noinline, naked, aligned(16))) \
++  void NAME(const ConvLayerArgs* args)                                   \
++  {                                                                     \
++    asm volatile(NAM_K6_HNONE(QUAD));                                    \
++  }
++
++NAM_K6_DEFINE_HNONE(conv_layer_k6_c12_hnone, NAM_K6_QUAD)
 +
 +#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS
-+// Identical four-op layer, with only the load schedule changed.
-+__attribute__((section(".itcmram_text"), noinline, naked))
-+void k6_compare_hnone(const ConvLayerArgs* args)
-+{
-+#if NAM_A2_K6_PAIRED
-+  asm volatile(NAM_K6_HNONE(NAM_K6_SINGLE_QUAD));
++#if NAM_A2_K6_SCHEDULE != 0
++NAM_K6_DEFINE_HNONE(k6_compare_base, NAM_K6_SINGLE_QUAD)
 +#else
-+  asm volatile(NAM_K6_HNONE(NAM_K6_PAIRED_QUAD));
++constexpr auto k6_compare_base = conv_layer_k6_c12_hnone;
 +#endif
-+}
++#if NAM_A2_K6_SCHEDULE != 1
++NAM_K6_DEFINE_HNONE(k6_compare_offset, NAM_K6_OFFSET_QUAD)
++#else
++constexpr auto k6_compare_offset = conv_layer_k6_c12_hnone;
 +#endif
++#if NAM_A2_K6_SCHEDULE != 2
++NAM_K6_DEFINE_HNONE(k6_compare_spread, NAM_K6_SPREAD_QUAD)
++#else
++constexpr auto k6_compare_spread = conv_layer_k6_c12_hnone;
++#endif
++#if NAM_A2_K6_SCHEDULE != 3
++NAM_K6_DEFINE_HNONE(k6_compare_paired, NAM_K6_PAIRED_QUAD)
++#else
++constexpr auto k6_compare_paired = conv_layer_k6_c12_hnone;
++#endif
++#endif
++#undef NAM_K6_DEFINE_HNONE
 +#undef NAM_K6_HNONE
 +
 +// Merged 4-op K=6 4x2 kernel for odd layers in an SHADD16 group (kHeadShadd, all rs==12).
@@ -3296,6 +3399,16 @@ index 33af67a..15963ae 100644
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K6
 +#undef NAM_K15_TAPS
 +#undef NAM_CONV_QUAD_INIT_SMLAW
++#undef NAM_K6_OFFSET_INIT
++#undef NAM_K6_EARLY
++#undef NAM_K6_SPREAD
++#undef NAM_K6_LDR_PAIR
++#undef NAM_K6_NEXT_PAIR
++#undef NAM_K6_LDR_TAP
++#undef NAM_K6_NEXT_TAP
++#undef NAM_K6_LDR_QUAD
++#undef NAM_K6_OFFSET_QUAD
++#undef NAM_K6_SPREAD_QUAD
 +#undef NAM_K6_SINGLE_INIT
 +#undef NAM_K6_SINGLE_QUAD
 +#undef NAM_K6_PAIR
@@ -4723,14 +4836,12 @@ index 33af67a..15963ae 100644
 +{
 +  if (GetMaxBufferSize() != 48) return;
 +  alignas(8) uint32_t scratch[48 * kWordsPerFrame], reference[48 * kWordsPerFrame];
-+  uint32_t cycles[2][2] = {};
-+  bool match = true;
 +  using Kernel = void (*)(const ConvLayerArgs*);
-+#if NAM_A2_K6_PAIRED
-+  const Kernel kernels[] = {k6_compare_hnone, conv_layer_k6_c12_hnone};
-+#else
-+  const Kernel kernels[] = {conv_layer_k6_c12_hnone, k6_compare_hnone};
-+#endif
++  constexpr Kernel kernels[] = {k6_compare_base, k6_compare_offset, k6_compare_spread, k6_compare_paired};
++  constexpr const char* names[] = {"LDR", "offset", "spread", "LDRD"};
++  constexpr unsigned count = std::size(kernels);
++  uint32_t cycles[2][count] = {};
++  bool match = true;
 +  for (int li = 0; li < kNumLayers; ++li)
 +  {
 +    const auto& layer = _layers[li];
@@ -4743,13 +4854,18 @@ index 33af67a..15963ae 100644
 +                       layer.conv_b.data(), layer.mixin_w.data(), 48 * 16};
 +    kernels[0](&args);
 +    std::memcpy(reference, scratch, sizeof(scratch));
-+    kernels[1](&args);
-+    match &= std::memcmp(reference, scratch, sizeof(scratch)) == 0;
++    for (unsigned i = 1; i < count; ++i)
++    {
++      for (size_t j = 0; j < std::size(scratch); ++j) scratch[j] = ~reference[j];
++      kernels[i](&args);
++      match &= std::memcmp(reference, scratch, sizeof(scratch)) == 0;
++    }
++    // Rotate the starting kernel so each one occupies every position twice.
 +    for (unsigned round = 0; round < 8; ++round)
 +    {
-+      for (unsigned i = 0; i < 2; ++i)
++      for (unsigned i = 0; i < count; ++i)
 +      {
-+        const unsigned which = (round ^ i) & 1;
++        const unsigned which = (round + i) % count;
 +        const auto kernel = kernels[which];
 +        const uint32_t start = DWT->CYCCNT;
 +        kernel(&args);
@@ -4759,10 +4875,13 @@ index 33af67a..15963ae 100644
 +      }
 +    }
 +  }
-+  std::snprintf(out_buf, out_cap, "K6 cycles/layer (LDR/LDRD): dtcm=%lu/%lu heap=%lu/%lu live=%s match=%s",
++  std::snprintf(out_buf, out_cap,
++                "K6 cyc LDR/offset/spread/LDRD d=%lu/%lu/%lu/%lu h=%lu/%lu/%lu/%lu live=%s match=%s",
 +                (unsigned long)cycles[0][0], (unsigned long)cycles[0][1],
++                (unsigned long)cycles[0][2], (unsigned long)cycles[0][3],
 +                (unsigned long)cycles[1][0], (unsigned long)cycles[1][1],
-+                NAM_A2_K6_PAIRED ? "LDRD" : "LDR", match ? "yes" : "NO");
++                (unsigned long)cycles[1][2], (unsigned long)cycles[1][3],
++                names[NAM_A2_K6_SCHEDULE], match ? "yes" : "NO");
 +}
 +
 +void A2FastModel8Int16::run_substage_bench(char* out_buf, size_t out_cap)
@@ -4939,7 +5058,7 @@ index 33af67a..15963ae 100644
 
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
-@@ -814,11 +4394,7 @@ struct A2FastConfig : public ModelConfig
+@@ -814,11 +4513,7 @@ struct A2FastConfig : public ModelConfig
 
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
@@ -4952,7 +5071,7 @@ index 33af67a..15963ae 100644
    }
  };
 
-@@ -873,23 +4449,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+@@ -873,23 +4568,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -4976,7 +5095,7 @@ index 33af67a..15963ae 100644
    if (config.value("in_channels", 1) != 1)
      return false;
 
-@@ -907,7 +4478,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -907,7 +4597,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
 
@@ -4984,7 +5103,7 @@ index 33af67a..15963ae 100644
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +4487,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +4606,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -4992,7 +5111,7 @@ index 33af67a..15963ae 100644
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +4496,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +4615,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5000,7 +5119,7 @@ index 33af67a..15963ae 100644
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +4507,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +4626,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5008,7 +5127,7 @@ index 33af67a..15963ae 100644
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +4514,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +4633,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5016,7 +5135,7 @@ index 33af67a..15963ae 100644
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +4521,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +4640,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5029,7 +5148,7 @@ index 33af67a..15963ae 100644
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +4533,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +4652,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
 
@@ -5037,7 +5156,7 @@ index 33af67a..15963ae 100644
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +4543,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +4662,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
 
@@ -5045,7 +5164,7 @@ index 33af67a..15963ae 100644
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +4550,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +4669,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5059,7 +5178,7 @@ index 33af67a..15963ae 100644
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +4570,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +4689,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");

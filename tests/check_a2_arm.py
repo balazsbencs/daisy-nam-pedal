@@ -7,8 +7,9 @@ from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS
 from unicorn import arm_const as arm
 
-# One 8 KiB slot per operand allows all D13 taps and the final frame to fit.
+# Use the upper half for long histories, leaving space below the stack.
 ARGS, WEIGHTS, Z, INPUT, OUTPUT, BIAS, TAPS, MIXIN = range(0x20000000, 0x20010000, 8192)
+HISTORY = 0x20010000
 
 
 class CortexM7:
@@ -88,11 +89,11 @@ def check_conv(cpu, taps, dilation, mode, shift, name, frames=48, wrap=False):
     # Check untouched lanes and a guard quad beyond the output.
     head, z = samples((frames+4)*8), samples((frames+4)*8)
     cpu.put(WEIGHTS, weights)
-    cpu.put(INPUT, history)
+    cpu.put(HISTORY, history)
     cpu.put(MIXIN, x)
     cpu.put(OUTPUT, head)
     cpu.put(Z, z)
-    cpu.put(TAPS, [INPUT + 16*pos for pos in positions], "i")
+    cpu.put(TAPS, [HISTORY + 16*pos for pos in positions], "i")
     variable = (taps == 15 and mode == 1) or name.endswith(("_var", "_edge"))
     shifts = (11, 13) if variable else (12, 12)
     if merged:
@@ -134,11 +135,14 @@ def check_k6_paths(cpu):
         "conv_op_k6_last_c12": 2, "conv_op_k6_last_var": 2,
         "conv_layer_k6_c12_hnone": 2, "conv_layer_k6_c12_hshadd": 3,
     }
-    if any("k6_compare_hnoneE" in symbol for symbol in cpu.functions):
-        kernels["k6_compare_hnone"] = 2
+    for variant in ("base", "offset", "spread", "paired", "hnone"):
+        name = "k6_compare_" + variant
+        if any(name + "E" in symbol for symbol in cpu.functions):
+            kernels[name] = 2
     for name, mode in kernels.items():
         for frames, stride, wrap in ((4, 1, False), (20, 17, True),
-                                     (48, 41, True), (64, 7, False)):
+                                     (48, 41, True), (48, 101, False),
+                                     (48, 239, True), (64, 7, False)):
             check_conv(cpu, 6, stride, mode, 4, name, frames, wrap)
 
 
