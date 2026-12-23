@@ -50,8 +50,10 @@ NAM_ENG_ITCM void AudioEngine::Process(const float* in, float* out, size_t frame
         scratch_in_[i] = in[i] * gain;
 
 #if NAM_ENABLE_REALTIME_EFFECTS
-    gate_.Process(scratch_in_, frames);
-    compressor_.Process(scratch_in_, frames);
+    if (gate_.Enabled())
+        gate_.Process(scratch_in_, frames);
+    if (compressor_.Enabled())
+        compressor_.Process(scratch_in_, frames);
 #endif
 
     // NAM model stage.
@@ -92,7 +94,8 @@ NAM_ENG_ITCM void AudioEngine::Process(const float* in, float* out, size_t frame
 
 #if NAM_ENABLE_REALTIME_EFFECTS
     eq_.Process(scratch_out_, frames);
-    delay_.Process(scratch_out_, frames);
+    if (delay_.Enabled())
+        delay_.Process(scratch_out_, frames);
 #endif
 
     // Apply output volume and write result.
