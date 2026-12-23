@@ -107,7 +107,7 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..20ecf91 100644
+index 33af67a..7a484b6 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
@@ -1327,7 +1327,7 @@ index 33af67a..20ecf91 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,55 +807,2472 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,55 +807,2650 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
  
@@ -1393,8 +1393,8 @@ index 33af67a..20ecf91 100644
    for (int f = 0; f < num_frames; f++)
      out0[f] = static_cast<NAM_SAMPLE>(head_out[f]);
 +#endif
-+}
-+
+ }
+ 
 +// =============================================================================
 +// A2FastModel8Int16 — ARMv7E-M SMLAD (2 MACs/cycle = 960 MMAC/s @ 480 MHz)
 +// fixed-point int16/int32 engine for Full A2 (Channels = 8) on Cortex-M7.
@@ -1568,16 +1568,17 @@ index 33af67a..20ecf91 100644
 +{
 +  const uint32_t* w;            // +0   8 words for output pair (o0, o1)
 +  const uint32_t* z_q;          // +4   z_q_buf (4 words = 16 bytes/frame)
-+  uint32_t* lin_slot;           // +8   &_layer_in_ptr[op] (stride 16 bytes/frame)
-+  int32_t lb0;                  // +12
-+  int32_t lb1;                  // +16
-+  int32_t rs0;                  // +20  l1x1_rshift[o0]
-+  int32_t rs1;                  // +24  l1x1_rshift[o1]
-+  int32_t res_rshift;           // +28  Q_in[li] - Q_in[li+1] (0 = QADD16 fast path)
-+  int32_t num_quads;            // +32  num_frames / 4
++  const uint32_t* lin_in;       // +8   &cur_layer.history[src_wp * 4 + op] (stride 16 bytes/frame)
++  uint32_t* lin_out;            // +12  &next_layer.history[next_wp * 4 + op] (stride 16 bytes/frame)
++  int32_t lb0;                  // +16
++  int32_t lb1;                  // +20
++  int32_t rs0;                  // +24  l1x1_rshift[o0]
++  int32_t rs1;                  // +28  l1x1_rshift[o1]
++  int32_t res_rshift;           // +32  Q_in[li] - Q_in[li+1] (0 = QADD16 fast path)
++  int32_t num_quads;            // +36  num_frames / 4
 +};
 +#if NAM_A2_USE_ARM_ASM
-+static_assert(offsetof(L1x1OpArgs, num_quads) == 32, "L1x1OpArgs layout mismatch");
++static_assert(offsetof(L1x1OpArgs, num_quads) == 36, "L1x1OpArgs layout mismatch");
 +#endif
 +
 +// Hand-scheduled Cortex-M7 Thumb-2 4x2 (4 frames x 2 outputs) SMLAD + QADD16 kernels.
@@ -1593,21 +1594,8 @@ index 33af67a..20ecf91 100644
 +  "ldr r4, [r1, #0]\n"                                         \
 +  "ldr r5, [r1, #16]\n"
 +
-+// Core 4x2 body (up to final 3 SMLADs of p=3; last read of r1 is ldr r5, [r1, #60]).
-+#define NAM_SMLAD_TAP_4X2_CORE                                 \
-+  /* p = 0 (r2, r3, r4, r5 preloaded) */                       \
-+  "smlad r6,  r2, r4, r6\n"                                    \
-+  "smlad r10, r3, r4, r10\n"                                   \
-+  "ldr   r4,  [r1, #32]\n"                                     \
-+  "smlad r7,  r2, r5, r7\n"                                    \
-+  "smlad r11, r3, r5, r11\n"                                   \
-+  "ldr   r5,  [r1, #48]\n"                                     \
-+  "smlad r8,  r2, r4, r8\n"                                    \
-+  "smlad r12, r3, r4, r12\n"                                   \
-+  "ldr   r4,  [r1, #4]\n"                                      \
-+  "smlad r9,  r2, r5, r9\n"                                    \
-+  "ldr   r2,  [r0, #8]\n"                                      \
-+  "smlad lr,  r3, r5, lr\n"                                    \
++// p = 1..3 body (shared by conv and l1x1; l1x1 uses bias-seeded p=0 to eliminate 6 MOVs!).
++#define NAM_SMLAD_TAP_4X2_P123                                 \
 +  /* p = 1 (9 cycles: 5 of 6 16-bit LDRs dual-issue, >=2 cyc load-use!) */ \
 +  "ldr   r3,  [r0, #12]\n"                                     \
 +  "ldr   r5,  [r1, #20]\n"                                     \
@@ -1649,21 +1637,72 @@ index 33af67a..20ecf91 100644
 +  "ldr   r5,  [r1, #60]\n"                                     \
 +  "smlad r8,  r2, r4, r8\n"
 +
++// Core 4x2 body (up to final 3 SMLADs of p=3; last read of r1 is ldr r5, [r1, #60]).
++#define NAM_SMLAD_TAP_4X2_CORE                                 \
++  /* p = 0 (r2, r3, r4, r5 preloaded) */                       \
++  "smlad r6,  r2, r4, r6\n"                                    \
++  "smlad r10, r3, r4, r10\n"                                   \
++  "ldr   r4,  [r1, #32]\n"                                     \
++  "smlad r7,  r2, r5, r7\n"                                    \
++  "smlad r11, r3, r5, r11\n"                                   \
++  "ldr   r5,  [r1, #48]\n"                                     \
++  "smlad r8,  r2, r4, r8\n"                                    \
++  "smlad r12, r3, r4, r12\n"                                   \
++  "ldr   r4,  [r1, #4]\n"                                      \
++  "smlad r9,  r2, r5, r9\n"                                    \
++  "ldr   r2,  [r0, #8]\n"                                      \
++  "smlad lr,  r3, r5, lr\n"                                    \
++  NAM_SMLAD_TAP_4X2_P123
++
++// Bias-seeded 4x2 l1x1 body: seeds p=0 directly from r9 (lb0) and lr (lb1),
++// eliminating 6 MOV instructions per quad (6,336 MOVs/block)!
++#define NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE                   \
++  "vmov  r0,  s0\n"                                            \
++  "vmov  r1,  s1\n"                                            \
++  "ldr   r2,  [r0, #0]\n"                                      \
++  "vmov  r9,  s4\n"                                            \
++  "ldr   r3,  [r0, #4]\n"                                      \
++  "vmov  lr,  s5\n"                                            \
++  "ldr   r4,  [r1, #0]\n"                                      \
++  "ldr   r5,  [r1, #16]\n"                                     \
++  "smlad r6,  r2, r4, r9\n"                                    \
++  "smlad r10, r3, r4, lr\n"                                    \
++  "ldr   r4,  [r1, #32]\n"                                     \
++  "smlad r7,  r2, r5, r9\n"                                    \
++  "smlad r11, r3, r5, lr\n"                                    \
++  "ldr   r5,  [r1, #48]\n"                                     \
++  "smlad r8,  r2, r4, r9\n"                                    \
++  "smlad r12, r3, r4, lr\n"                                    \
++  "ldr   r4,  [r1, #4]\n"                                      \
++  "smlad r9,  r2, r5, r9\n"                                    \
++  "ldr   r2,  [r0, #8]\n"                                      \
++  "smlad lr,  r3, r5, lr\n"                                    \
++  NAM_SMLAD_TAP_4X2_P123
++
 +#define NAM_SMLAD_TAP_4X2_FINISH                               \
 +  "smlad r12, r3, r4, r12\n"                                   \
 +  "smlad r9,  r2, r5, r9\n"                                    \
 +  "smlad lr,  r3, r5, lr\n"
 +
-+// Zero-stall K=6 tap transition + next-tap preload: hides vmov/add/ldr r2 behind final 3 SMLADs!
-+#define NAM_SMLAD_TAP_4X2_TRANS_K6(NEXT_SREG)                  \
++// Load K=6 tap_h[0] into s3 and relative byte deltas (tap_h[k] - tap_h[k-1]) into s4..s8.
++#define NAM_K6_LOAD_REL_TAPS                                   \
++  "ldr r1, [r0, #4]\n"                                         \
++  "ldr r2, [r1, #0]\n  vmov s3, r2\n"                          \
++  "ldr r3, [r1, #4]\n  sub r4, r3, r2\n vmov s4, r4\n"         \
++  "ldr r2, [r1, #8]\n  sub r4, r2, r3\n vmov s5, r4\n"         \
++  "ldr r3, [r1, #12]\n sub r4, r3, r2\n vmov s6, r4\n"         \
++  "ldr r2, [r1, #16]\n sub r4, r2, r3\n vmov s7, r4\n"         \
++  "ldr r3, [r1, #20]\n sub r4, r3, r2\n vmov s8, r4\n"
++
++// Zero-stall relative K=6 tap transition: only 1 VMOV per tap (saves 5,040 VMOVs/block!).
++#define NAM_SMLAD_TAP_4X2_TRANS_K6(DELTA_SREG)                 \
 +  "add   r0,  r0, #32\n"                                       \
-+  "vmov  r1,  " NEXT_SREG "\n"                                 \
 +  "smlad r12, r3, r4, r12\n"                                   \
-+  "vmov  r4,  s1\n"                                            \
++  "vmov  r4,  " DELTA_SREG "\n"                                \
 +  "smlad r9,  r2, r5, r9\n"                                    \
++  "add   r1,  r1, r4\n"                                        \
 +  "ldr   r2,  [r0, #0]\n"                                      \
 +  "smlad lr,  r3, r5, lr\n"                                    \
-+  "add   r1,  r1, r4\n"                                        \
 +  "ldr   r3,  [r0, #4]\n"                                      \
 +  "ldr   r4,  [r1, #0]\n"                                      \
 +  "ldr   r5,  [r1, #16]\n"
@@ -1875,13 +1914,7 @@ index 33af67a..20ecf91 100644
 +    "movs r2, #0\n"
 +    "vmov s1, r2\n"
 +    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
-+    "ldr r1, [r0, #4]\n"
-+    "ldr r2, [r1, #0]\n  vmov s3, r2\n"
-+    "ldr r2, [r1, #4]\n  vmov s4, r2\n"
-+    "ldr r2, [r1, #8]\n  vmov s5, r2\n"
-+    "ldr r2, [r1, #12]\n vmov s6, r2\n"
-+    "ldr r2, [r1, #16]\n vmov s7, r2\n"
-+    "ldr r2, [r1, #20]\n vmov s8, r2\n"
++    NAM_K6_LOAD_REL_TAPS
 +    "ldr r2, [r0, #12]\n vmov s9, r2\n"
 +
 +    "ldr r2, [r0, #20]\n vmov s10, r2\n"
@@ -1925,13 +1958,7 @@ index 33af67a..20ecf91 100644
 +    "movs r2, #0\n"
 +    "vmov s1, r2\n"
 +    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
-+    "ldr r1, [r0, #4]\n"
-+    "ldr r2, [r1, #0]\n  vmov s3, r2\n"
-+    "ldr r2, [r1, #4]\n  vmov s4, r2\n"
-+    "ldr r2, [r1, #8]\n  vmov s5, r2\n"
-+    "ldr r2, [r1, #12]\n vmov s6, r2\n"
-+    "ldr r2, [r1, #16]\n vmov s7, r2\n"
-+    "ldr r2, [r1, #20]\n vmov s8, r2\n"
++    NAM_K6_LOAD_REL_TAPS
 +    "ldr r2, [r0, #12]\n vmov s9, r2\n"
 +
 +    "ldr r2, [r0, #20]\n vmov s10, r2\n"
@@ -2003,13 +2030,7 @@ index 33af67a..20ecf91 100644
 +    "movs r2, #0\n"
 +    "vmov s1, r2\n"
 +    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
-+    "ldr r1, [r0, #4]\n"
-+    "ldr r2, [r1, #0]\n  vmov s3, r2\n"
-+    "ldr r2, [r1, #4]\n  vmov s4, r2\n"
-+    "ldr r2, [r1, #8]\n  vmov s5, r2\n"
-+    "ldr r2, [r1, #12]\n vmov s6, r2\n"
-+    "ldr r2, [r1, #16]\n vmov s7, r2\n"
-+    "ldr r2, [r1, #20]\n vmov s8, r2\n"
++    NAM_K6_LOAD_REL_TAPS
 +
 +    "ldr r2, [r0, #20]\n vmov s10, r2\n"
 +    "ldr r2, [r0, #24]\n vmov s11, r2\n"
@@ -2065,7 +2086,128 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// General K=6 4x2 low-reg kernel (Layer 0 IsFirst=1, Layer 22 IsLast=1, or variable rs != 12).
++// Dedicated branch-free K=6 4x2 variable-shift kernel for middle layers (e.g. Marshall).
++__attribute__((section(".itcmram_text"), noinline, naked))
++void conv_op_k6_mid_var(const ConvOpArgs* args)
++{
++  asm volatile(
++    "push {r4-r11, lr}\n"
++    "sub sp, sp, #16\n"
++
++    "movw r2, #0x5C29\n"
++    "movt r2, #0x028F\n"
++    "vmov s0, r2\n"
++    "movs r2, #0\n"
++    "vmov s1, r2\n"
++    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
++    NAM_K6_LOAD_REL_TAPS
++    "ldr r2, [r0, #12]\n vmov s9, r2\n"
++
++    "ldr r2, [r0, #20]\n vmov s10, r2\n"
++    "ldr r2, [r0, #24]\n vmov s11, r2\n"
++    "ldr r2, [r0, #28]\n vmov s12, r2\n"
++    "ldr r2, [r0, #32]\n vmov s13, r2\n"
++    "ldr r2, [r0, #36]\n vmov s14, r2\n"
++    "ldr r2, [r0, #40]\n vmov s15, r2\n"
++
++    "ldr r2, [r0, #8]\n  str r2, [sp, #0]\n"  // xq_ptr
++    "ldr r2, [r0, #16]\n str r2, [sp, #4]\n"  // head_ptr
++    "ldr r2, [r0, #48]\n str r2, [sp, #8]\n"  // quad_rem
++    "ldr r2, [r0, #44]\n str r2, [sp, #12]\n" // h_rshift
++
++    "1:\n"
++    NAM_CONV_QUAD_INIT_SMLAW_K6("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
++
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s4")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s5")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s6")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s7")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s8")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_FINISH
++
++    NAM_CONV_LEAKY_AND_ZQ_4X2_MID
++    "ldr r1, [sp, #4]\n"
++    "ldr r2, [sp, #12]\n"
++    NAM_CONV_HEAD_ACCUM_4X2_MID
++    "add r1, r1, #64\n  str r1, [sp, #4]\n"
++    "vmov r2, s1\n  add r2, r2, #64\n  vmov s1, r2\n"
++    "ldr r3, [sp, #8]\n  subs r3, r3, #1\n  str r3, [sp, #8]\n"
++    "bne.w 1b\n"
++
++    "add sp, sp, #16\n"
++    "pop {r4-r11, pc}\n"
++  );
++}
++
++// Dedicated branch-free K=6 4x2 variable-shift kernel for Layer 22 (skips z_q completely!).
++__attribute__((section(".itcmram_text"), noinline, naked))
++void conv_op_k6_last_var(const ConvOpArgs* args)
++{
++  asm volatile(
++    "push {r4-r11, lr}\n"
++    "sub sp, sp, #16\n"
++
++    "movw r2, #0x5C29\n"
++    "movt r2, #0x028F\n"
++    "vmov s0, r2\n"
++    "movs r2, #0\n"
++    "vmov s1, r2\n"
++    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
++    NAM_K6_LOAD_REL_TAPS
++
++    "ldr r2, [r0, #20]\n vmov s10, r2\n"
++    "ldr r2, [r0, #24]\n vmov s11, r2\n"
++    "ldr r2, [r0, #28]\n vmov s12, r2\n"
++    "ldr r2, [r0, #32]\n vmov s13, r2\n"
++    "ldr r2, [r0, #36]\n vmov s14, r2\n"
++    "ldr r2, [r0, #40]\n vmov s15, r2\n"
++
++    "ldr r2, [r0, #8]\n  str r2, [sp, #0]\n"
++    "ldr r2, [r0, #16]\n str r2, [sp, #4]\n"
++    "ldr r2, [r0, #48]\n str r2, [sp, #8]\n"
++    "ldr r2, [r0, #44]\n str r2, [sp, #12]\n"
++
++    "1:\n"
++    NAM_CONV_QUAD_INIT_SMLAW_K6("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
++
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s4")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s5")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s6")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s7")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_TRANS_K6("s8")
++    NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_FINISH
++
++    "vmov r0, s0\n  vmov r1, s14\n  vmov r2, s15\n"
++    "cmp r6, #0\n   it lt\n  smmulrlt r6,  r6,  r0\n"
++    "cmp r10, #0\n  it lt\n  smmulrlt r10, r10, r0\n"
++    "asr r6, r6, r1\n"
++    "cmp r7, #0\n   it lt\n  smmulrlt r7,  r7,  r0\n"
++    "asr r10, r10, r2\n  ssat r6, #16, r6\n"
++    "cmp r11, #0\n  it lt\n  smmulrlt r11, r11, r0\n"
++    "ssat r10, #16, r10\n  asr r7, r7, r1\n"
++    "cmp r8, #0\n   it lt\n  smmulrlt r8,  r8,  r0\n"
++    "asr r11, r11, r2\n  ssat r7, #16, r7\n"
++    "cmp r12, #0\n  it lt\n  smmulrlt r12, r12, r0\n"
++    "ssat r11, #16, r11\n  asr r8, r8, r1\n"
++    "cmp r9, #0\n   it lt\n  smmulrlt r9,  r9,  r0\n"
++    "asr r12, r12, r2\n  ssat r8, #16, r8\n"
++    "cmp lr, #0\n   it lt\n  smmulrlt lr,  lr,  r0\n"
++    "ssat r12, #16, r12\n  asr r9, r9, r1\n  asr lr, lr, r2\n"
++    "ssat r9, #16, r9\n  ssat lr, #16, lr\n"
++    "ldr r1, [sp, #4]\n"
++    "ldr r2, [sp, #12]\n"
++    NAM_CONV_HEAD_ACCUM_4X2_MID
++    "add r1, r1, #64\n  str r1, [sp, #4]\n"
++    "vmov r2, s1\n  add r2, r2, #64\n  vmov s1, r2\n"
++    "ldr r3, [sp, #8]\n  subs r3, r3, #1\n  str r3, [sp, #8]\n"
++    "bne.w 1b\n"
++
++    "add sp, sp, #16\n"
++    "pop {r4-r11, pc}\n"
++  );
++}
++
++// General K=6 4x2 low-reg kernel (Layer 0 IsFirst=1 with variable rs != 12).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void conv_op_k6_edge(const ConvOpArgs* args)
 +{
@@ -2079,13 +2221,7 @@ index 33af67a..20ecf91 100644
 +    "movs r2, #0\n"
 +    "vmov s1, r2\n"
 +    "ldr r2, [r0, #0]\n  vmov s2, r2\n"
-+    "ldr r1, [r0, #4]\n"
-+    "ldr r2, [r1, #0]\n  vmov s3, r2\n"
-+    "ldr r2, [r1, #4]\n  vmov s4, r2\n"
-+    "ldr r2, [r1, #8]\n  vmov s5, r2\n"
-+    "ldr r2, [r1, #12]\n vmov s6, r2\n"
-+    "ldr r2, [r1, #16]\n vmov s7, r2\n"
-+    "ldr r2, [r1, #20]\n vmov s8, r2\n"
++    NAM_K6_LOAD_REL_TAPS
 +    "ldr r2, [r0, #12]\n vmov s9, r2\n"
 +
 +    "ldr r2, [r0, #20]\n vmov s10, r2\n"
@@ -2291,7 +2427,7 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// Fast-path 4x2 layer1x1 + QADD16 residual with constant shift=13 (rs0 == rs1 == 13).
++// Fast-path 4x2 layer1x1 + QADD16 residual with constant shift=13 (direct ring write: lin_in -> lin_out).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void l1x1_op_fused_qadd16_c13(const L1x1OpArgs* args)
 +{
@@ -2300,29 +2436,19 @@ index 33af67a..20ecf91 100644
 +
 +    "ldr r2, [r0, #0]\n  vmov s0, r2\n" // w_base
 +    "ldr r2, [r0, #4]\n  vmov s1, r2\n" // z_q_ptr
-+    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_ptr
-+    "ldr r2, [r0, #32]\n vmov s3, r2\n" // quad_rem
-+    "ldr r2, [r0, #12]\n vmov s4, r2\n" // lb0
-+    "ldr r2, [r0, #16]\n vmov s5, r2\n" // lb1
++    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_in
++    "ldr r2, [r0, #36]\n vmov s3, r2\n" // quad_rem
++    "ldr r2, [r0, #16]\n vmov s4, r2\n" // lb0
++    "ldr r2, [r0, #20]\n vmov s5, r2\n" // lb1
++    "ldr r2, [r0, #12]\n vmov s6, r2\n" // lin_out
 +
 +    "1:\n"
-+    "vmov r0, s0\n"
-+    "vmov r1, s1\n"
-+    "vmov r6, s4\n"
-+    "ldr  r2, [r0, #0]\n"
-+    "mov  r7, r6\n"
-+    "ldr  r3, [r0, #4]\n"
-+    "mov  r8, r6\n"
-+    "ldr  r4, [r1, #0]\n"
-+    "mov  r9, r6\n"
-+    "ldr  r5, [r1, #16]\n"
-+    "vmov r10, s5\n"
-+    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
-+    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add  r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r1, s2\n"
++    "vmov r2, s6\n"
 +    "ldr  r3, [r1, #0]\n"
 +    "ssat r6,  #16, r6,  asr #13\n"
 +    "ssat r10, #16, r10, asr #13\n"
@@ -2331,25 +2457,26 @@ index 33af67a..20ecf91 100644
 +    "qadd16 r4, r3, r4\n"
 +    "ldr  r3, [r1, #16]\n"
 +    "ssat r11, #16, r11, asr #13\n"
-+    "str  r4, [r1, #0]\n"
++    "str  r4, [r2, #0]\n"
 +    "pkhbt r5, r7, r11, lsl #16\n"
 +    "ssat r8,  #16, r8,  asr #13\n"
 +    "qadd16 r5, r3, r5\n"
 +    "ldr  r3, [r1, #32]\n"
 +    "ssat r12, #16, r12, asr #13\n"
-+    "str  r5, [r1, #16]\n"
++    "str  r5, [r2, #16]\n"
 +    "pkhbt r4, r8, r12, lsl #16\n"
 +    "ssat r9,  #16, r9,  asr #13\n"
 +    "qadd16 r4, r3, r4\n"
 +    "ldr  r3, [r1, #48]\n"
 +    "ssat lr,  #16, lr,  asr #13\n"
-+    "str  r4, [r1, #32]\n"
++    "str  r4, [r2, #32]\n"
 +    "pkhbt r5, r9, lr,  lsl #16\n"
 +    "qadd16 r5, r3, r5\n"
 +    "vmov r0, s3\n"
-+    "str  r5, [r1, #48]\n"
++    "str  r5, [r2, #48]\n"
 +
 +    "add  r1, r1, #64\n  vmov s2, r1\n"
++    "add  r2, r2, #64\n  vmov s6, r2\n"
 +    "subs r0, r0, #1\n   vmov s3, r0\n"
 +    "bne.w 1b\n"
 +
@@ -2357,7 +2484,7 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// Fallback 4x2 layer1x1 + QADD16 residual with variable shifts.
++// Fallback 4x2 layer1x1 + QADD16 residual with variable shifts (lin_in -> lin_out).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void l1x1_op_fused_qadd16_var(const L1x1OpArgs* args)
 +{
@@ -2366,32 +2493,21 @@ index 33af67a..20ecf91 100644
 +
 +    "ldr r2, [r0, #0]\n  vmov s0, r2\n" // w_base
 +    "ldr r2, [r0, #4]\n  vmov s1, r2\n" // z_q_ptr
-+    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_ptr
-+    "ldr r2, [r0, #32]\n vmov s3, r2\n" // quad_rem
-+    "ldr r2, [r0, #12]\n vmov s4, r2\n" // lb0
-+    "ldr r2, [r0, #16]\n vmov s5, r2\n" // lb1
-+    "ldr r2, [r0, #20]\n vmov s6, r2\n" // rs0
-+    "ldr r2, [r0, #24]\n vmov s7, r2\n" // rs1
++    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_in
++    "ldr r2, [r0, #36]\n vmov s3, r2\n" // quad_rem
++    "ldr r2, [r0, #16]\n vmov s4, r2\n" // lb0
++    "ldr r2, [r0, #20]\n vmov s5, r2\n" // lb1
++    "ldr r2, [r0, #24]\n vmov s6, r2\n" // rs0
++    "ldr r2, [r0, #28]\n vmov s7, r2\n" // rs1
++    "ldr r2, [r0, #12]\n vmov s8, r2\n" // lin_out
 +
 +    "1:\n"
-+    "vmov r0, s0\n"
-+    "vmov r1, s1\n"
-+    "vmov r6, s4\n"
-+    "ldr  r2, [r0, #0]\n"
-+    "mov  r7, r6\n"
-+    "ldr  r3, [r0, #4]\n"
-+    "mov  r8, r6\n"
-+    "ldr  r4, [r1, #0]\n"
-+    "mov  r9, r6\n"
-+    "ldr  r5, [r1, #16]\n"
-+    "vmov r10, s5\n"
-+    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
-+    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r0, s6\n  vmov r2, s7\n"
-+    "vmov r1, s2\n"
++    "vmov r1, s2\n  vmov r5, s8\n"
 +    "asr r6, r6, r0\n  asr r10, r10, r2\n"
 +    "ldr r3, [r1, #0]\n"
 +    "ssat r6, #16, r6\n  ssat r10, #16, r10\n"
@@ -2400,24 +2516,25 @@ index 33af67a..20ecf91 100644
 +    "qadd16 r4, r3, r4\n"
 +    "ldr r3, [r1, #16]\n"
 +    "ssat r7, #16, r7\n  ssat r11, #16, r11\n"
-+    "str r4, [r1, #0]\n"
-+    "pkhbt r5, r7, r11, lsl #16\n"
++    "str r4, [r5, #0]\n"
++    "pkhbt r4, r7, r11, lsl #16\n"
 +    "asr r8, r8, r0\n  asr r12, r12, r2\n"
-+    "qadd16 r5, r3, r5\n"
++    "qadd16 r4, r3, r4\n"
 +    "ldr r3, [r1, #32]\n"
 +    "ssat r8, #16, r8\n  ssat r12, #16, r12\n"
-+    "str r5, [r1, #16]\n"
++    "str r4, [r5, #16]\n"
 +    "pkhbt r4, r8, r12, lsl #16\n"
 +    "asr r9, r9, r0\n  asr lr,  lr,  r2\n"
 +    "qadd16 r4, r3, r4\n"
 +    "ldr r3, [r1, #48]\n"
 +    "ssat r9, #16, r9\n  ssat lr,  #16, lr\n"
-+    "str r4, [r1, #32]\n"
-+    "pkhbt r5, r9, lr,  lsl #16\n"
-+    "qadd16 r5, r3, r5\n"
-+    "str r5, [r1, #48]\n"
++    "str r4, [r5, #32]\n"
++    "pkhbt r4, r9, lr,  lsl #16\n"
++    "qadd16 r4, r3, r4\n"
++    "str r4, [r5, #48]\n"
 +
 +    "add r1, r1, #64\n  vmov s2, r1\n"
++    "add r5, r5, #64\n  vmov s8, r5\n"
 +    "vmov r3, s3\n  subs r3, r3, #1\n  vmov s3, r3\n"
 +    "bne.w 1b\n"
 +
@@ -2425,7 +2542,7 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// Fast-path shifted 4x2 layer1x1 + residual update (res_rshift == 1, rs0 == rs1 == 13).
++// Fast-path shifted 4x2 layer1x1 + residual update (res_rshift == 1, rs0 == rs1 == 13, lin_in -> lin_out).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void l1x1_op_fused_shift_p1_c13(const L1x1OpArgs* args)
 +{
@@ -2434,29 +2551,19 @@ index 33af67a..20ecf91 100644
 +
 +    "ldr r2, [r0, #0]\n  vmov s0, r2\n"
 +    "ldr r2, [r0, #4]\n  vmov s1, r2\n"
-+    "ldr r2, [r0, #8]\n  vmov s2, r2\n"
-+    "ldr r2, [r0, #32]\n vmov s3, r2\n"
-+    "ldr r2, [r0, #12]\n vmov s4, r2\n"
-+    "ldr r2, [r0, #16]\n vmov s5, r2\n"
++    "ldr r2, [r0, #8]\n  vmov s2, r2\n" // lin_in
++    "ldr r2, [r0, #36]\n vmov s3, r2\n" // quad_rem
++    "ldr r2, [r0, #16]\n vmov s4, r2\n" // lb0
++    "ldr r2, [r0, #20]\n vmov s5, r2\n" // lb1
++    "ldr r2, [r0, #12]\n vmov s6, r2\n" // lin_out
 +
 +    "1:\n"
-+    "vmov r0, s0\n"
-+    "vmov r1, s1\n"
-+    "vmov r6, s4\n"
-+    "ldr  r2, [r0, #0]\n"
-+    "mov  r7, r6\n"
-+    "ldr  r3, [r0, #4]\n"
-+    "mov  r8, r6\n"
-+    "ldr  r4, [r1, #0]\n"
-+    "mov  r9, r6\n"
-+    "ldr  r5, [r1, #16]\n"
-+    "vmov r10, s5\n"
-+    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
-+    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add  r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r1, s2\n"
++    "vmov r5, s6\n"
 +    "ldr  r2, [r1, #0]\n"
 +    "asr  r6,  r6,  #13\n  asr r10, r10, #13\n"
 +    "sxth r3,  r2\n        asr r2,  r2,  #16\n"
@@ -2464,26 +2571,27 @@ index 33af67a..20ecf91 100644
 +    "ldr  r2, [r1, #16]\n"
 +    "ssat r6,  #16, r6\n   ssat r10, #16, r10\n"
 +    "pkhbt r4, r6,  r10, lsl #16\n"
-+    "asr  r7,  r7,  #13\n  str r4, [r1, #0]\n  asr r11, r11, #13\n"
++    "asr  r7,  r7,  #13\n  str r4, [r5, #0]\n  asr r11, r11, #13\n"
 +    "sxth r3,  r2\n        asr r2,  r2,  #16\n"
 +    "add  r7,  r7,  r3, asr #1\n  add r11, r11, r2, asr #1\n"
 +    "ldr  r2, [r1, #32]\n"
 +    "ssat r7,  #16, r7\n   ssat r11, #16, r11\n"
 +    "pkhbt r4, r7,  r11, lsl #16\n"
-+    "asr  r8,  r8,  #13\n  str r4, [r1, #16]\n asr r12, r12, #13\n"
++    "asr  r8,  r8,  #13\n  str r4, [r5, #16]\n asr r12, r12, #13\n"
 +    "sxth r3,  r2\n        asr r2,  r2,  #16\n"
 +    "add  r8,  r8,  r3, asr #1\n  add r12, r12, r2, asr #1\n"
 +    "ldr  r2, [r1, #48]\n"
 +    "ssat r8,  #16, r8\n   ssat r12, #16, r12\n"
 +    "pkhbt r4, r8,  r12, lsl #16\n"
-+    "asr  r9,  r9,  #13\n  str r4, [r1, #32]\n asr lr,  lr,  #13\n"
++    "asr  r9,  r9,  #13\n  str r4, [r5, #32]\n asr lr,  lr,  #13\n"
 +    "sxth r3,  r2\n        asr r2,  r2,  #16\n"
 +    "add  r9,  r9,  r3, asr #1\n  add lr,  lr,  r2, asr #1\n"
 +    "ssat r9,  #16, r9\n   ssat lr,  #16, lr\n"
 +    "pkhbt r4, r9,  lr,  lsl #16\n"
 +    "vmov r0, s3\n"
-+    "str  r4, [r1, #48]\n"
++    "str  r4, [r5, #48]\n"
 +    "add  r1, r1, #64\n  vmov s2, r1\n"
++    "add  r5, r5, #64\n  vmov s6, r5\n"
 +    "subs r0, r0, #1\n   vmov s3, r0\n"
 +    "bne.w 1b\n"
 +
@@ -2491,7 +2599,7 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// Shifted 4x2 low-reg layer1x1 + residual update (res_rshift != 0).
++// Shifted 4x2 low-reg layer1x1 + residual update (res_rshift != 0, lin_in -> lin_out).
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void l1x1_op_fused_shift(const L1x1OpArgs* args)
 +{
@@ -2500,28 +2608,17 @@ index 33af67a..20ecf91 100644
 +
 +    "ldr r2, [r0, #0]\n  vmov s0, r2\n"
 +    "ldr r2, [r0, #4]\n  vmov s1, r2\n"
-+    "ldr r2, [r0, #8]\n  vmov s2, r2\n"
-+    "ldr r2, [r0, #32]\n vmov s3, r2\n"
-+    "ldr r2, [r0, #12]\n vmov s4, r2\n"
-+    "ldr r2, [r0, #16]\n vmov s5, r2\n"
-+    "ldr r2, [r0, #20]\n vmov s6, r2\n"
-+    "ldr r2, [r0, #24]\n vmov s7, r2\n"
-+    "ldr r2, [r0, #28]\n vmov s8, r2\n"
++    "ldr r2, [r0, #8]\n  vmov s2, r2\n"  // lin_in
++    "ldr r2, [r0, #36]\n vmov s3, r2\n"  // quad_rem
++    "ldr r2, [r0, #16]\n vmov s4, r2\n"  // lb0
++    "ldr r2, [r0, #20]\n vmov s5, r2\n"  // lb1
++    "ldr r2, [r0, #24]\n vmov s6, r2\n"  // rs0
++    "ldr r2, [r0, #28]\n vmov s7, r2\n"  // rs1
++    "ldr r2, [r0, #32]\n vmov s8, r2\n"  // res_rshift
++    "ldr r2, [r0, #12]\n vmov s9, r2\n"  // lin_out
 +
 +    "1:\n"
-+    "vmov r0, s0\n"
-+    "vmov r1, s1\n"
-+    "vmov r6, s4\n"
-+    "ldr  r2, [r0, #0]\n"
-+    "mov  r7, r6\n"
-+    "ldr  r3, [r0, #4]\n"
-+    "mov  r8, r6\n"
-+    "ldr  r4, [r1, #0]\n"
-+    "mov  r9, r6\n"
-+    "ldr  r5, [r1, #16]\n"
-+    "vmov r10, s5\n"
-+    "mov  r11, r10\n  mov r12, r10\n  mov lr, r10\n"
-+    NAM_SMLAD_TAP_4X2_CORE
++    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +    NAM_SMLAD_TAP_4X2_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
 +
@@ -2532,26 +2629,28 @@ index 33af67a..20ecf91 100644
 +    "asr r9, r9, r0\n  asr lr,  lr,  r2\n"
 +
 +    "vmov r1, s2\n"
++    "vmov r5, s9\n"
 +    "vmov r0, s8\n"
 +    "cmp r0, #0\n"
 +    "blt 3f\n"
 +    // res_rshift > 0
-+    "ldr r2, [r1, #0]\n  sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r6\n  add r2, r2, r10\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #0]\n"
-+    "ldr r2, [r1, #16]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r7\n  add r2, r2, r11\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #16]\n"
-+    "ldr r2, [r1, #32]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r8\n  add r2, r2, r12\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #32]\n"
-+    "ldr r2, [r1, #48]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r9\n  add r2, r2, lr\n  ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #48]\n"
++    "ldr r2, [r1, #0]\n  sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r6\n  add r2, r2, r10\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #0]\n"
++    "ldr r2, [r1, #16]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r7\n  add r2, r2, r11\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #16]\n"
++    "ldr r2, [r1, #32]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r8\n  add r2, r2, r12\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #32]\n"
++    "ldr r2, [r1, #48]\n sxth r3, r2\n  asr r2, r2, #16\n  asr r3, r3, r0\n  asr r2, r2, r0\n  add r3, r3, r9\n  add r2, r2, lr\n  ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #48]\n"
 +    "b 4f\n"
 +
 +    "3:\n"
 +    // res_rshift < 0
 +    "rsbs r0, r0, #0\n"
-+    "ldr r2, [r1, #0]\n  sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r6\n  add r2, r2, r10\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #0]\n"
-+    "ldr r2, [r1, #16]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r7\n  add r2, r2, r11\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #16]\n"
-+    "ldr r2, [r1, #32]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r8\n  add r2, r2, r12\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #32]\n"
-+    "ldr r2, [r1, #48]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r9\n  add r2, r2, lr\n  ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r1, #48]\n"
++    "ldr r2, [r1, #0]\n  sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r6\n  add r2, r2, r10\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #0]\n"
++    "ldr r2, [r1, #16]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r7\n  add r2, r2, r11\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #16]\n"
++    "ldr r2, [r1, #32]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r8\n  add r2, r2, r12\n ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #32]\n"
++    "ldr r2, [r1, #48]\n sxth r3, r2\n  asr r2, r2, #16\n  lsl r3, r3, r0\n  lsl r2, r2, r0\n  add r3, r3, r9\n  add r2, r2, lr\n  ssat r3, #16, r3\n  ssat r2, #16, r2\n  pkhbt r2, r3, r2, lsl #16\n  str r2, [r5, #48]\n"
 +
 +    "4:\n"
 +    "add r1, r1, #64\n  vmov s2, r1\n"
++    "add r5, r5, #64\n  vmov s9, r5\n"
 +    "vmov r3, s3\n  subs r3, r3, #1\n  vmov s3, r3\n"
 +    "bne.w 1b\n"
 +
@@ -2559,7 +2658,66 @@ index 33af67a..20ecf91 100644
 +  );
 +}
 +
-+// Compact 16-bit LDR + SMLAD 64-word dot product for _head_forward (zero stack spills!).
++// 4-frame tiled 16-bit LDR + SMLAD head convolution (reuses each weight across 4 frames:
++// cuts weight loads 4x from 3,072 -> 768 and calls 48 -> 12 per block).
++__attribute__((section(".itcmram_text"), noinline, naked))
++void head_dot64x4_smlad(const uint32_t* hw, const uint32_t* hbase, int32_t* out4)
++{
++  asm volatile(
++    "push {r4-r11, lr}\n"
++    "mov  r12, r2\n"
++    "movs r6, #0\n  movs r7, #0\n  movs r8, #0\n  movs r9, #0\n"
++    "movs r10, #16\n"
++    "1:\n"
++    "ldr   r2, [r0, #0]\n"
++    "ldr   r3, [r1, #0]\n"
++    "ldr   r4, [r1, #16]\n"
++    "ldr   r5, [r1, #32]\n"
++    "smlad r6, r2, r3, r6\n"
++    "ldr   r3, [r1, #48]\n"
++    "smlad r7, r2, r4, r7\n"
++    "ldr   r4, [r1, #4]\n"
++    "smlad r8, r2, r5, r8\n"
++    "ldr   r5, [r1, #20]\n"
++    "smlad r9, r2, r3, r9\n"
++
++    "ldr   r2, [r0, #4]\n"
++    "ldr   r3, [r1, #36]\n"
++    "smlad r6, r2, r4, r6\n"
++    "ldr   r4, [r1, #52]\n"
++    "smlad r7, r2, r5, r7\n"
++    "ldr   r5, [r1, #8]\n"
++    "smlad r8, r2, r3, r8\n"
++    "ldr   r3, [r1, #24]\n"
++    "smlad r9, r2, r4, r9\n"
++
++    "ldr   r2, [r0, #8]\n"
++    "ldr   r4, [r1, #40]\n"
++    "smlad r6, r2, r5, r6\n"
++    "ldr   r5, [r1, #56]\n"
++    "smlad r7, r2, r3, r7\n"
++    "ldr   r3, [r1, #12]\n"
++    "smlad r8, r2, r4, r8\n"
++    "ldr   r4, [r1, #28]\n"
++    "smlad r9, r2, r5, r9\n"
++
++    "ldr   r2, [r0, #12]\n"
++    "ldr   r5, [r1, #44]\n"
++    "smlad r6, r2, r3, r6\n"
++    "ldr   r3, [r1, #60]\n"
++    "smlad r7, r2, r4, r7\n"
++    "add   r0, r0, #16\n"
++    "smlad r8, r2, r5, r8\n"
++    "add   r1, r1, #16\n"
++    "smlad r9, r2, r3, r9\n"
++    "subs  r10, r10, #1\n"
++    "bne   1b\n"
++    "stmia r12, {r6-r9}\n"
++    "pop {r4-r11, pc}\n"
++  );
++}
++
++// Compact 16-bit LDR + SMLAD 64-word dot product for scalar remainder in _head_forward.
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +int32_t head_dot64_smlad(const uint32_t* hw, const uint32_t* hk)
 +{
@@ -2649,8 +2807,11 @@ index 33af67a..20ecf91 100644
 +#endif
 +
 +#undef NAM_SMLAD_TAP_4X2_PRELOAD
++#undef NAM_SMLAD_TAP_4X2_P123
 +#undef NAM_SMLAD_TAP_4X2_CORE
++#undef NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +#undef NAM_SMLAD_TAP_4X2_FINISH
++#undef NAM_K6_LOAD_REL_TAPS
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K6
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K15
 +#undef NAM_CONV_QUAD_INIT_SMLAW
@@ -2719,6 +2880,8 @@ index 33af67a..20ecf91 100644
 +inline void conv_op_k6_mid_c12(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
 +inline void conv_op_k6_first_c12(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
 +inline void conv_op_k6_last_c12(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
++inline void conv_op_k6_mid_var(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
++inline void conv_op_k6_last_var(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
 +inline void conv_op_k6_edge(const ConvOpArgs* args) { conv_op_fused_portable<6>(args); }
 +inline void conv_op_k15_mid_c12(const ConvOpArgs* args) { conv_op_fused_portable<15>(args); }
 +inline void conv_op_k15_mid_var(const ConvOpArgs* args) { conv_op_fused_portable<15>(args); }
@@ -2746,18 +2909,19 @@ index 33af67a..20ecf91 100644
 +    {
 +      const int32_t d0 = a0[t] >> args->rs0;
 +      const int32_t d1 = a1[t] >> args->rs1;
-+      uint32_t& slot = args->lin_slot[static_cast<size_t>(f0 + t) * 4u];
++      const uint32_t cur = args->lin_in[static_cast<size_t>(f0 + t) * 4u];
++      uint32_t& dst = args->lin_out[static_cast<size_t>(f0 + t) * 4u];
 +      if (args->res_rshift == 0)
 +      {
-+        slot = qadd16_op(slot, pack_i16(ssat16(d0), ssat16(d1)));
++        dst = qadd16_op(cur, pack_i16(ssat16(d0), ssat16(d1)));
 +      }
 +      else
 +      {
-+        const int32_t cur0 = static_cast<int16_t>(slot & 0xFFFFu);
-+        const int32_t cur1 = static_cast<int16_t>(slot >> 16);
++        const int32_t cur0 = static_cast<int16_t>(cur & 0xFFFFu);
++        const int32_t cur1 = static_cast<int16_t>(cur >> 16);
 +        const int32_t r0 = (args->res_rshift > 0) ? (cur0 >> args->res_rshift) : (cur0 << (-args->res_rshift));
 +        const int32_t r1 = (args->res_rshift > 0) ? (cur1 >> args->res_rshift) : (cur1 << (-args->res_rshift));
-+        slot = pack_i16(ssat16(r0 + d0), ssat16(r1 + d1));
++        dst = pack_i16(ssat16(r0 + d0), ssat16(r1 + d1));
 +      }
 +    }
 +  }
@@ -2774,6 +2938,12 @@ index 33af67a..20ecf91 100644
 +  for (int i = 0; i < 64; ++i)
 +    acc = smlad_op(hw[i], hk[i], acc);
 +  return acc;
++}
++
++inline void head_dot64x4_smlad(const uint32_t* hw, const uint32_t* hbase, int32_t* out4)
++{
++  for (int t = 0; t < 4; ++t)
++    out4[t] = head_dot64_smlad(hw, hbase + static_cast<size_t>(t) * 4u);
 +}
 +
 +#endif // NAM_A2_USE_ARM_ASM
@@ -2847,15 +3017,13 @@ index 33af67a..20ecf91 100644
 +  int _head_cap = 0;
 +  int _head_write_pos = 0;
 +
-+  // Working buffers (DTCM-resident when available).
-+  uint32_t* _layer_in_ptr = nullptr; // maxBufferSize * 4 words (8 int16s/frame)
++  // Working buffers (DTCM-resident when available; l1x1 writes directly into next layer history).
 +  uint32_t* _z_q_ptr = nullptr;      // maxBufferSize * 4 words (conv -> l1x1)
 +  int16_t* _xq_ptr = nullptr;        // maxBufferSize int16s (Q15 cond input)
-+  std::vector<uint32_t> _layer_in_heap;
 +  std::vector<uint32_t> _z_q_heap;
 +  std::vector<int16_t> _xq_heap;
 +
-+  // Heap arena for large-layer histories (D=101, D=239) that spill past DTCM.
++  // Heap arena for large-layer histories (D=239) that spill past DTCM.
 +  std::vector<uint32_t> _history_arena;
 +
 +  int _prewarm_samples = 0;
@@ -2876,14 +3044,15 @@ index 33af67a..20ecf91 100644
 +  }
 +
 +  void _load_and_quantize_weights(const float* weights, size_t weight_count);
-+  NAM_A2_ITCM void _ring_write(QLayer& L, int num_frames);
++  NAM_A2_ITCM void _ring_commit(QLayer& L, int num_frames);
 +  NAM_A2_ITCM void _head_forward(float* output, int num_frames);
 +  __attribute__((noinline)) void _layer_forward_tail(QLayer& L, const uint32_t* const* tap_base_ptrs, int K,
-+                                                     const int16_t* xq, int f_start, int num_frames, int head_wp,
-+                                                     bool is_first, bool is_last);
++                                                     const int16_t* xq, const uint32_t* lin_in_base,
++                                                     uint32_t* lin_out_base, int f_start, int num_frames,
++                                                     int head_wp, bool is_first, bool is_last);
 +
 +  template <int KernelSize, bool IsFirst, bool IsLast>
-+  NAM_A2_ITCM void _layer_forward_k(QLayer& L, const int16_t* xq, int num_frames, int head_wp);
++  NAM_A2_ITCM void _layer_forward_k(QLayer& L, QLayer* next_L, const int16_t* xq, int num_frames, int head_wp);
 +};
 +
 +static A2FastModel8Int16* g_last_a2_int16 = nullptr;
@@ -3267,19 +3436,6 @@ index 33af67a..20ecf91 100644
 +  if (uint32_t* p = _dtcm.alloc<uint32_t>(lin_words))
 +  {
 +    std::memset(p, 0, lin_words * sizeof(uint32_t));
-+    _layer_in_ptr = p;
-+    _layer_in_heap.clear();
-+    _layer_in_heap.shrink_to_fit();
-+  }
-+  else
-+  {
-+    _layer_in_heap.assign(lin_words, 0u);
-+    _layer_in_ptr = _layer_in_heap.data();
-+  }
-+
-+  if (uint32_t* p = _dtcm.alloc<uint32_t>(lin_words))
-+  {
-+    std::memset(p, 0, lin_words * sizeof(uint32_t));
 +    _z_q_ptr = p;
 +    _z_q_heap.clear();
 +    _z_q_heap.shrink_to_fit();
@@ -3365,32 +3521,30 @@ index 33af67a..20ecf91 100644
 +  }
 +}
 +
-+NAM_A2_ITCM void A2FastModel8Int16::_ring_write(QLayer& L, int num_frames)
++// Commits num_frames written directly at L.history[L.write_pos .. L.write_pos + num_frames - 1]
++// into the circular + tail-mirror ring buffer, eliminating the full-block copy in the common case.
++NAM_A2_ITCM void A2FastModel8Int16::_ring_commit(QLayer& L, int num_frames)
 +{
 +  uint32_t* const hist = L.history;
-+  const uint32_t* const src = _layer_in_ptr;
 +  const int cap = L.ring_cap;
 +  const int wp = L.write_pos;
 +  const int max_buf = GetMaxBufferSize();
 +  const int first = std::min(num_frames, cap - wp);
 +
-+  copy_words_inline(hist + static_cast<size_t>(wp) * kWordsPerFrame, src,
-+                    static_cast<size_t>(first) * kWordsPerFrame);
-+  // Keep tail mirror hist[cap .. cap + max_buf - 1] == hist[0 .. max_buf - 1]
-+  // incrementally with zero K-tap scan loop!
-+  if (__builtin_expect(wp < max_buf, 0))
-+  {
-+    const int m = std::min(first, max_buf - wp);
-+    copy_words_inline(hist + static_cast<size_t>(cap + wp) * kWordsPerFrame, src,
-+                      static_cast<size_t>(m) * kWordsPerFrame);
-+  }
++  // If the direct write spilled past cap into the tail mirror, copy wrapped frames to [0..rem).
 +  if (__builtin_expect(first < num_frames, 0))
 +  {
 +    const int rem = num_frames - first;
-+    const uint32_t* const src2 = src + static_cast<size_t>(first) * kWordsPerFrame;
-+    copy_words_inline(hist, src2, static_cast<size_t>(rem) * kWordsPerFrame);
-+    copy_words_inline(hist + static_cast<size_t>(cap) * kWordsPerFrame, src2,
++    copy_words_inline(hist, hist + static_cast<size_t>(cap) * kWordsPerFrame,
 +                      static_cast<size_t>(rem) * kWordsPerFrame);
++  }
++  // Keep tail mirror hist[cap .. cap + max_buf - 1] == hist[0 .. max_buf - 1] synced.
++  if (__builtin_expect(wp < max_buf, 0))
++  {
++    const int m = std::min(first, max_buf - wp);
++    copy_words_inline(hist + static_cast<size_t>(cap + wp) * kWordsPerFrame,
++                      hist + static_cast<size_t>(wp) * kWordsPerFrame,
++                      static_cast<size_t>(m) * kWordsPerFrame);
 +  }
 +  int new_wp = wp + num_frames;
 +  if (new_wp >= cap)
@@ -3399,7 +3553,8 @@ index 33af67a..20ecf91 100644
 +}
 +
 +template <int KernelSize, bool IsFirst, bool IsLast>
-+NAM_A2_ITCM void A2FastModel8Int16::_layer_forward_k(QLayer& L, const int16_t* xq, int num_frames, int head_wp)
++NAM_A2_ITCM void A2FastModel8Int16::_layer_forward_k(QLayer& L, QLayer* next_L, const int16_t* xq,
++                                                     int num_frames, int head_wp)
 +{
 +  constexpr int K = KernelSize;
 +  const int D = L.dilation;
@@ -3407,6 +3562,7 @@ index 33af67a..20ecf91 100644
 +  const uint32_t* const hist = L.history;
 +
 +  // Precompute per-tap base frame pointers for frame 0 of this block.
++  // tap_base_ptrs[K - 1] points to the contiguous current-block input frames of layer L.
 +  const uint32_t* tap_base_ptrs[K];
 +  for (int k = 0; k < K; ++k)
 +  {
@@ -3415,6 +3571,10 @@ index 33af67a..20ecf91 100644
 +      p += cap;
 +    tap_base_ptrs[k] = hist + static_cast<size_t>(p) * kWordsPerFrame;
 +  }
++
++  const uint32_t* const lin_in_base = tap_base_ptrs[K - 1];
++  uint32_t* const lin_out_base =
++    next_L ? (next_L->history + static_cast<size_t>(next_L->write_pos) * kWordsPerFrame) : nullptr;
 +
 +  const int nF4 = num_frames & ~3;
 +  if (__builtin_expect(nF4 > 0, 1))
@@ -3456,7 +3616,12 @@ index 33af67a..20ecf91 100644
 +        }
 +        else
 +        {
-+          conv_op_k6_edge(&cargs);
++          if constexpr (IsFirst)
++            conv_op_k6_edge(&cargs);
++          else if constexpr (IsLast)
++            conv_op_k6_last_var(&cargs);
++          else
++            conv_op_k6_mid_var(&cargs);
 +        }
 +      }
 +      else
@@ -3470,7 +3635,7 @@ index 33af67a..20ecf91 100644
 +
 +    if constexpr (!IsLast)
 +    {
-+      // 4 fused calls cover all num_quads (48 frames = 12 quads) for layer1x1 + QADD16 residual.
++      // 4 fused calls cover all num_quads (48 frames = 12 quads) for layer1x1 + direct ring residual write.
 +      L1x1OpArgs largs;
 +      largs.z_q = _z_q_ptr;
 +      largs.res_rshift = L.res_rshift;
@@ -3482,7 +3647,8 @@ index 33af67a..20ecf91 100644
 +        const int o0 = op * 2;
 +        const int o1 = o0 + 1;
 +        largs.w = L.l1x1_w.data() + op * 8;
-+        largs.lin_slot = _layer_in_ptr + op;
++        largs.lin_in = lin_in_base + op;
++        largs.lin_out = lin_out_base + op;
 +        largs.lb0 = L.l1x1_b[o0];
 +        largs.lb1 = L.l1x1_b[o1];
 +        largs.rs0 = L.l1x1_rshift[o0];
@@ -3508,16 +3674,19 @@ index 33af67a..20ecf91 100644
 +
 +  // Scalar tail for non-multiple-of-4 block sizes (never entered on 48-sample blocks).
 +  if (__builtin_expect(nF4 < num_frames, 0))
-+    _layer_forward_tail(L, tap_base_ptrs, K, xq, nF4, num_frames, head_wp, IsFirst, IsLast);
++    _layer_forward_tail(L, tap_base_ptrs, K, xq, lin_in_base, lin_out_base, nF4, num_frames, head_wp, IsFirst, IsLast);
++
++  if constexpr (!IsLast)
++    _ring_commit(*next_L, num_frames);
 +}
 +
 +void A2FastModel8Int16::_layer_forward_tail(QLayer& L, const uint32_t* const* tap_base_ptrs, int K,
-+                                            const int16_t* xq, int f_start, int num_frames, int head_wp,
++                                            const int16_t* xq, const uint32_t* lin_in_base,
++                                            uint32_t* lin_out_base, int f_start, int num_frames, int head_wp,
 +                                            bool is_first, bool is_last)
 +{
 +  const int8_t head_rshift = L.head_rshift;
 +  const int8_t res_rshift = L.res_rshift;
-+  uint32_t* const lin_base = _layer_in_ptr;
 +  uint32_t* const head_base = _head_history_ptr + static_cast<size_t>(head_wp) * kWordsPerFrame;
 +
 +  for (int f = f_start; f < num_frames; ++f)
@@ -3574,24 +3743,25 @@ index 33af67a..20ecf91 100644
 +        }
 +        const int32_t d0 = s0 >> L.l1x1_rshift[o0];
 +        const int32_t d1 = s1 >> L.l1x1_rshift[o1];
-+        uint32_t& slot = lin_base[static_cast<size_t>(f) * kWordsPerFrame + op];
++        const uint32_t cur = lin_in_base[static_cast<size_t>(f) * kWordsPerFrame + op];
++        uint32_t& dst = lin_out_base[static_cast<size_t>(f) * kWordsPerFrame + op];
 +        if (res_rshift == 0)
 +        {
-+          slot = qadd16_op(slot, pack_i16(ssat16(d0), ssat16(d1)));
++          dst = qadd16_op(cur, pack_i16(ssat16(d0), ssat16(d1)));
 +        }
 +        else
 +        {
-+          const int32_t cur0 = static_cast<int16_t>(slot & 0xFFFFu);
-+          const int32_t cur1 = static_cast<int16_t>(slot >> 16);
++          const int32_t cur0 = static_cast<int16_t>(cur & 0xFFFFu);
++          const int32_t cur1 = static_cast<int16_t>(cur >> 16);
 +          const int32_t r0 = (res_rshift > 0) ? (cur0 >> res_rshift) : (cur0 << (-res_rshift));
 +          const int32_t r1 = (res_rshift > 0) ? (cur1 >> res_rshift) : (cur1 << (-res_rshift));
-+          slot = pack_i16(ssat16(r0 + d0), ssat16(r1 + d1));
++          dst = pack_i16(ssat16(r0 + d0), ssat16(r1 + d1));
 +        }
 +      }
 +    }
 +  }
- }
- 
++}
++
 +NAM_A2_ITCM void A2FastModel8Int16::_head_forward(float* output, int num_frames)
 +{
 +  const int base = _head_write_pos - num_frames - (kHeadKernelSize - 1);
@@ -3600,7 +3770,17 @@ index 33af67a..20ecf91 100644
 +  const float scale = _head_out_scale;
 +  const float hb = _head_b_scaled;
 +
-+  for (int f = 0; f < num_frames; ++f)
++  int f = 0;
++  for (; f + 4 <= num_frames; f += 4)
++  {
++    int32_t acc4[4];
++    head_dot64x4_smlad(hw, hbase + static_cast<size_t>(f) * kWordsPerFrame, acc4);
++    output[f] = static_cast<float>(acc4[0]) * scale + hb;
++    output[f + 1] = static_cast<float>(acc4[1]) * scale + hb;
++    output[f + 2] = static_cast<float>(acc4[2]) * scale + hb;
++    output[f + 3] = static_cast<float>(acc4[3]) * scale + hb;
++  }
++  for (; f < num_frames; ++f)
 +  {
 +    const int32_t acc = head_dot64_smlad(hw, hbase + static_cast<size_t>(f) * kWordsPerFrame);
 +    output[f] = static_cast<float>(acc) * scale + hb;
@@ -3616,7 +3796,7 @@ index 33af67a..20ecf91 100644
 +  NAM_SAMPLE* out0 = output[0];
 +
 +  int16_t* const xq = _xq_ptr;
-+  uint32_t* lin = _layer_in_ptr;
++  uint32_t* lin = _layers[0].history + static_cast<size_t>(_layers[0].write_pos) * kWordsPerFrame;
 +  const float r0 = _rechannel_scaled[0], r1 = _rechannel_scaled[1];
 +  const float r2 = _rechannel_scaled[2], r3 = _rechannel_scaled[3];
 +  const float r4 = _rechannel_scaled[4], r5 = _rechannel_scaled[5];
@@ -3631,47 +3811,35 @@ index 33af67a..20ecf91 100644
 +    lin[2] = pack_i16(ssat16(fast_lrintf(r4 * x)), ssat16(fast_lrintf(r5 * x)));
 +    lin[3] = pack_i16(ssat16(fast_lrintf(r6 * x)), ssat16(fast_lrintf(r7 * x)));
 +  }
++  _ring_commit(_layers[0], num_frames);
 +
 +  const int head_keep = kHeadKernelSize - 1;
 +  if (_head_write_pos + num_frames > _head_cap)
 +  {
-+    uint32_t* const dst = _head_history_ptr;
-+    const uint32_t* const src = _head_history_ptr + static_cast<size_t>(_head_write_pos - head_keep) * kWordsPerFrame;
-+    const size_t words = static_cast<size_t>(head_keep) * kWordsPerFrame;
-+    for (size_t i = 0; i < words; ++i)
-+      dst[i] = src[i];
++    copy_words_inline(_head_history_ptr,
++                      _head_history_ptr + static_cast<size_t>(_head_write_pos - head_keep) * kWordsPerFrame,
++                      static_cast<size_t>(head_keep) * kWordsPerFrame);
 +    _head_write_pos = head_keep;
 +  }
 +  const int head_wp = _head_write_pos;
 +
 +  // Layer 0 (K=6, IsFirst=true, IsLast=false)
-+  _ring_write(_layers[0], num_frames);
-+  _layer_forward_k<6, true, false>(_layers[0], xq, num_frames, head_wp);
++  _layer_forward_k<6, true, false>(_layers[0], &_layers[1], xq, num_frames, head_wp);
 +
 +  // Layers 1..13 (K=6)
 +  for (int li = 1; li < 14; ++li)
-+  {
-+    _ring_write(_layers[li], num_frames);
-+    _layer_forward_k<6, false, false>(_layers[li], xq, num_frames, head_wp);
-+  }
++    _layer_forward_k<6, false, false>(_layers[li], &_layers[li + 1], xq, num_frames, head_wp);
 +
 +  // Layers 14..15 (K=15)
 +  for (int li = 14; li < 16; ++li)
-+  {
-+    _ring_write(_layers[li], num_frames);
-+    _layer_forward_k<15, false, false>(_layers[li], xq, num_frames, head_wp);
-+  }
++    _layer_forward_k<15, false, false>(_layers[li], &_layers[li + 1], xq, num_frames, head_wp);
 +
 +  // Layers 16..21 (K=6)
 +  for (int li = 16; li < kNumLayers - 1; ++li)
-+  {
-+    _ring_write(_layers[li], num_frames);
-+    _layer_forward_k<6, false, false>(_layers[li], xq, num_frames, head_wp);
-+  }
++    _layer_forward_k<6, false, false>(_layers[li], &_layers[li + 1], xq, num_frames, head_wp);
 +
 +  // Layer 22 (K=6, IsFirst=false, IsLast=true)
-+  _ring_write(_layers[kNumLayers - 1], num_frames);
-+  _layer_forward_k<6, false, true>(_layers[kNumLayers - 1], xq, num_frames, head_wp);
++  _layer_forward_k<6, false, true>(_layers[kNumLayers - 1], nullptr, xq, num_frames, head_wp);
 +
 +  _head_write_pos = head_wp + num_frames;
 +
@@ -3693,6 +3861,10 @@ index 33af67a..20ecf91 100644
 +  float dummy_out[64] = {};
 +  uint32_t c_k6d = 0, c_k6s = 0, c_k15 = 0, c_l1 = 0, c_rg = 0, c_hd = 0;
 +
++  const uint32_t tr0_init = DWT->CYCCNT;
++  _ring_commit(_layers[0], num_frames);
++  c_rg += DWT->CYCCNT - tr0_init;
++
 +  const int head_keep = kHeadKernelSize - 1;
 +  if (_head_write_pos + num_frames > _head_cap)
 +  {
@@ -3707,10 +3879,6 @@ index 33af67a..20ecf91 100644
 +  for (int li = 0; li < kNumLayers; ++li)
 +  {
 +    QLayer& L = _layers[li];
-+    const uint32_t tr0 = DWT->CYCCNT;
-+    _ring_write(L, num_frames);
-+    c_rg += DWT->CYCCNT - tr0;
-+
 +    const int K = L.kernel_size;
 +    const int D = L.dilation;
 +    const int cap = L.ring_cap;
@@ -3751,7 +3919,9 @@ index 33af67a..20ecf91 100644
 +          else if (is_last) conv_op_k6_last_c12(&cargs);
 +          else conv_op_k6_mid_c12(&cargs);
 +        }
-+        else conv_op_k6_edge(&cargs);
++        else if (is_first) conv_op_k6_edge(&cargs);
++        else if (is_last) conv_op_k6_last_var(&cargs);
++        else conv_op_k6_mid_var(&cargs);
 +      }
 +      else
 +      {
@@ -3766,6 +3936,9 @@ index 33af67a..20ecf91 100644
 +
 +    if (!is_last)
 +    {
++      QLayer& next_L = _layers[li + 1];
++      const uint32_t* const lin_in_base = tap_base_ptrs[K - 1];
++      uint32_t* const lin_out_base = next_L.history + static_cast<size_t>(next_L.write_pos) * kWordsPerFrame;
 +      const uint32_t tl0 = DWT->CYCCNT;
 +      L1x1OpArgs largs;
 +      largs.z_q = _z_q_ptr;
@@ -3775,7 +3948,8 @@ index 33af67a..20ecf91 100644
 +      {
 +        const int o0 = op * 2, o1 = o0 + 1;
 +        largs.w = L.l1x1_w.data() + op * 8;
-+        largs.lin_slot = _layer_in_ptr + op;
++        largs.lin_in = lin_in_base + op;
++        largs.lin_out = lin_out_base + op;
 +        largs.lb0 = L.l1x1_b[o0]; largs.lb1 = L.l1x1_b[o1];
 +        largs.rs0 = L.l1x1_rshift[o0]; largs.rs1 = L.l1x1_rshift[o1];
 +        if (L.res_rshift == 0)
@@ -3789,6 +3963,10 @@ index 33af67a..20ecf91 100644
 +          l1x1_op_fused_shift(&largs);
 +      }
 +      c_l1 += DWT->CYCCNT - tl0;
++
++      const uint32_t tr0 = DWT->CYCCNT;
++      _ring_commit(next_L, num_frames);
++      c_rg += DWT->CYCCNT - tr0;
 +    }
 +  }
 +  _head_write_pos = head_wp + num_frames;
@@ -3822,7 +4000,7 @@ index 33af67a..20ecf91 100644
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
  // -----------------------------------------------------------------------------
-@@ -814,11 +3282,7 @@ struct A2FastConfig : public ModelConfig
+@@ -814,11 +3460,7 @@ struct A2FastConfig : public ModelConfig
  
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
@@ -3835,7 +4013,7 @@ index 33af67a..20ecf91 100644
    }
  };
  
-@@ -873,23 +3337,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+@@ -873,23 +3515,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -3859,7 +4037,7 @@ index 33af67a..20ecf91 100644
    if (config.value("in_channels", 1) != 1)
      return false;
  
-@@ -907,7 +3366,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -907,7 +3544,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
  
@@ -3867,7 +4045,7 @@ index 33af67a..20ecf91 100644
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +3375,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +3553,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3875,7 +4053,7 @@ index 33af67a..20ecf91 100644
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +3384,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +3562,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3883,7 +4061,7 @@ index 33af67a..20ecf91 100644
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +3395,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +3573,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3891,7 +4069,7 @@ index 33af67a..20ecf91 100644
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +3402,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +3580,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3899,7 +4077,7 @@ index 33af67a..20ecf91 100644
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +3409,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +3587,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3912,7 +4090,7 @@ index 33af67a..20ecf91 100644
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +3421,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +3599,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
  
@@ -3920,7 +4098,7 @@ index 33af67a..20ecf91 100644
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +3431,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +3609,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
  
@@ -3928,7 +4106,7 @@ index 33af67a..20ecf91 100644
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +3438,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +3616,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
  
@@ -3942,7 +4120,7 @@ index 33af67a..20ecf91 100644
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +3458,56 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +3636,56 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
