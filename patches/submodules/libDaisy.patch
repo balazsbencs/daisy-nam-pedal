@@ -1,18 +1,22 @@
 diff --git a/core/STM32H750IB_qspi.lds b/core/STM32H750IB_qspi.lds
-index 8e3eb131..62932ac5 100644
+index 8e3eb131..eebacc04 100644
 --- a/core/STM32H750IB_qspi.lds
 +++ b/core/STM32H750IB_qspi.lds
-@@ -36,8 +36,8 @@ SECTIONS
+@@ -36,10 +36,10 @@ SECTIONS
  		. = ALIGN(4);
  		_stext = .;
  
 -		*(.text)
 -		*(.text*)
+-		*(.rodata)
+-		*(.rodata*)
 +		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text)
 +		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text*)
- 		*(.rodata)
- 		*(.rodata*)
++		*(EXCLUDE_FILE(*arm_common_tables.o *arm_const_structs.o) .rodata)
++		*(EXCLUDE_FILE(*arm_common_tables.o *arm_const_structs.o) .rodata*)
  		*(.glue_7)
+ 		*(.glue_7t)
+ 		KEEP(*(.init))
 @@ -49,10 +49,16 @@ SECTIONS
  
  	} > QSPIFLASH
@@ -31,7 +35,16 @@ index 8e3eb131..62932ac5 100644
  		*(.gnu.linkonce.armextab.*)
  		. = ALIGN(4);
  	} > QSPIFLASH
-@@ -121,6 +127,31 @@ SECTIONS
+@@ -113,6 +119,8 @@ SECTIONS
+ 		PROVIDE(__data_start__ = _sdata);
+ 		*(.data)
+ 		*(.data*)
++		*arm_common_tables.o(.rodata .rodata*)
++		*arm_const_structs.o(.rodata .rodata*)
+ 		. = ALIGN(4);
+ 		_edata = .;
+ 
+@@ -121,6 +129,31 @@ SECTIONS
  
  	_sidata = LOADADDR(.data);
  
@@ -63,7 +76,7 @@ index 8e3eb131..62932ac5 100644
  	.bss (NOLOAD) :
  	{
  		. = ALIGN(4);
-@@ -267,4 +298,4 @@ SECTIONS
+@@ -267,4 +300,4 @@ SECTIONS
          libgcc.a ( * )
      }
  

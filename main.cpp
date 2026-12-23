@@ -478,14 +478,16 @@ int main()
                 uint32_t btot = DWT->CYCCNT - bt0;
                 uint32_t bnam = audio_engine.ConsumeMaxNamCycles();
                 uint32_t bir  = audio_engine.ConsumeMaxIrCycles();
-                daisy_seed.PrintLine("Bench[%d]: total=%.3fms (nam=%.3f ir=%.3f) heap=%luK/sdram=%luK",
+                daisy_seed.PrintLine("Bench[%d]: tot=%.3fms nam=%.3f ir=%.3f",
                     run,
                     static_cast<double>(btot) / 480000.0,
                     static_cast<double>(bnam) / 480000.0,
-                    static_cast<double>(bir) / 480000.0,
-                    (unsigned long)(g_sram_heap_used / 1024),
-                    (unsigned long)(g_sdram_heap_used / 1024));
+                    static_cast<double>(bir) / 480000.0);
+                System::Delay(50);
             }
+            daisy_seed.PrintLine("Heap: sram=%luK sdram=%luK",
+                (unsigned long)(g_sram_heap_used / 1024),
+                (unsigned long)(g_sdram_heap_used / 1024));
         }
 #endif
         System::Delay(200);
@@ -888,19 +890,14 @@ int main()
             audio_overload = (cb_max_cyc > kCbOverloadCyc);
             float input_peak = diag_input_peak;
             float output_peak = diag_output_peak;
-            float diff_peak = diag_diff_peak;
             diag_input_peak = 0.0f;
             diag_output_peak = 0.0f;
             diag_diff_peak = 0.0f;
-            daisy_seed.PrintLine("cb=%lu  cpu_peak=%.3fms (nam=%.3f ir=%.3f)%s  in=%.4f  out=%.4f  diff=%.4f  gain=%.2f  vol=%.2f  bypass=%s  heap=%luK/sdram=%luK",
+            daisy_seed.PrintLine("cb=%lu peak=%.3fms (nam=%.3f ir=%.3f)%s in=%.3f out=%.3f mem=%luK/%luK",
                 (unsigned long)cb_count, cb_ms, nam_ms, ir_ms,
-                audio_overload ? "  !OVERLOAD" : "",
+                audio_overload ? " !OVL" : "",
                 (double)input_peak,
                 (double)output_peak,
-                (double)diff_peak,
-                (double)audio_engine.GetInputGain(),
-                (double)audio_engine.GetOutputVol(),
-                audio_engine.GetBypass() ? "Y" : "N",
                 (unsigned long)(g_sram_heap_used / 1024),
                 (unsigned long)(g_sdram_heap_used / 1024));
             cb_max_cyc   = 0;
