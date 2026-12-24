@@ -12,7 +12,7 @@ index b2f46ea..163ca60 100644
  set(CMAKE_CXX_STANDARD_REQUIRED OFF)
  set(CMAKE_CXX_EXTENSIONS OFF)
 diff --git a/namb/get_dsp_namb.cpp b/namb/get_dsp_namb.cpp
-index 8247a83..85eeac2 100644
+index 8247a83..f0519e8 100644
 --- a/namb/get_dsp_namb.cpp
 +++ b/namb/get_dsp_namb.cpp
 @@ -3,8 +3,10 @@
@@ -40,7 +40,7 @@ index 8247a83..85eeac2 100644
  #include "binary_parser_registry.h"
  #include "namb_format.h"
  
-@@ -147,6 +153,76 @@ nam::ModelMetadata to_model_metadata(const ParsedMetadata& pm)
+@@ -147,6 +153,213 @@ nam::ModelMetadata to_model_metadata(const ParsedMetadata& pm)
    return meta;
  }
  
@@ -112,12 +112,149 @@ index 8247a83..85eeac2 100644
 +    *channels = la.channels;
 +  return true;
 +}
++
++// Zero-allocation A2 detector directly on the binary WaveNet model block.
++// Validates the exact same invariants as is_a2_wavenet_config() without
++// heap-allocating WaveNetConfig or copying weights into a temporary vector.
++bool try_match_a2_wavenet_binary(const uint8_t* model_data, size_t model_data_size, int* out_channels)
++{
++  using nam::wavenet::a2_fast::kDilations;
++  using nam::wavenet::a2_fast::kHeadKernelSize;
++  using nam::wavenet::a2_fast::kKernelSizes;
++  using nam::wavenet::a2_fast::kLeakySlope;
++  using nam::wavenet::a2_fast::kNumLayers;
++
++  if (model_data_size < 8)
++    return false;
++
++  try
++  {
++    BinaryReader r(model_data, model_data_size);
++    const uint8_t arch = r.read_u8();
++    if (arch != ARCH_WAVENET)
++      return false;
++    r.read_u8(); // reserved
++    r.read_u16(); // config_size
++
++    const uint8_t in_channels = r.read_u8();
++    const uint8_t has_head = r.read_u8();
++    const uint8_t num_layer_arrays = r.read_u8();
++    const uint8_t has_condition_dsp = r.read_u8();
++    if (in_channels != 1 || has_head != 0 || num_layer_arrays != 1 || has_condition_dsp != 0)
++      return false;
++
++    const uint16_t input_size = r.read_u16();
++    const uint16_t condition_size = r.read_u16();
++    const uint16_t head_size = r.read_u16();
++    const uint16_t la_channels = r.read_u16();
++    const uint16_t bottleneck = r.read_u16();
++    const uint16_t head_kernel_size_raw = r.read_u16();
++    const int head_kernel_size = (head_kernel_size_raw == 0) ? 1 : static_cast<int>(head_kernel_size_raw);
++
++    if (input_size != 1 || condition_size != 1 || head_size != 1)
++      return false;
++    if (la_channels != bottleneck)
++      return false;
++#if defined(NAM_A2_NANO_ONLY)
++    if (la_channels != 3)
++#else
++    if (la_channels != 3 && la_channels != 8)
++#endif
++      return false;
++    if (head_kernel_size != kHeadKernelSize)
++      return false;
++
++    const bool head_bias = r.read_u8() != 0;
++    const uint8_t num_dilations = r.read_u8();
++    const uint16_t groups_input = r.read_u16();
++    const uint16_t groups_input_mixin = r.read_u16();
++    if (!head_bias || num_dilations != kNumLayers || groups_input != 1 || groups_input_mixin != 1)
++      return false;
++
++    // layer1x1 (4 bytes)
++    const bool layer1x1_active = r.read_u8() != 0;
++    const uint16_t layer1x1_groups = r.read_u16();
++    r.read_u8(); // reserved
++    if (!layer1x1_active || layer1x1_groups != 1)
++      return false;
++
++    // head1x1 (6 bytes)
++    const bool head1x1_active = r.read_u8() != 0;
++    r.read_u16(); // out_channels
++    r.read_u16(); // groups
++    r.read_u8(); // reserved
++    if (head1x1_active)
++      return false;
++
++    // 8 FiLM params (32 bytes): all must be inactive (bit 0 == 0).
++    for (int f = 0; f < 8; ++f)
++    {
++      const uint8_t flags = r.read_u8();
++      r.read_u8();
++      r.read_u16();
++      if ((flags & 0x01u) != 0)
++        return false;
++    }
++
++    // Dilations
++    for (int i = 0; i < kNumLayers; ++i)
++    {
++      if (r.read_i32() != kDilations[i])
++        return false;
++    }
++
++    // Kernel sizes
++    for (int i = 0; i < kNumLayers; ++i)
++    {
++      if (r.read_u16() != kKernelSizes[i])
++        return false;
++    }
++
++    // Activation configs: all LeakyReLU(kLeakySlope)
++    for (int i = 0; i < kNumLayers; ++i)
++    {
++      const auto type = static_cast<nam::activations::ActivationType>(r.read_u8());
++      const uint8_t param_count = r.read_u8();
++      if (type != nam::activations::ActivationType::LeakyReLU || param_count < 1)
++        return false;
++      const float slope = r.read_f32();
++      for (uint8_t p = 1; p < param_count; ++p)
++        r.read_f32();
++      if (std::abs(slope - kLeakySlope) >= 1.0e-6f)
++        return false;
++    }
++
++    // Gating modes: all GATING_NONE
++    for (int i = 0; i < kNumLayers; ++i)
++    {
++      const uint8_t gm = r.read_u8();
++      if (gm == GATING_GATED || gm == GATING_BLENDED)
++        return false;
++    }
++
++    // Secondary activations (skip safely, validating bounds)
++    for (int i = 0; i < kNumLayers; ++i)
++    {
++      r.read_u8(); // type
++      const uint8_t param_count = r.read_u8();
++      r.skip(static_cast<size_t>(param_count) * sizeof(float));
++    }
++
++    if (out_channels)
++      *out_channels = static_cast<int>(la_channels);
++    return true;
++  }
++  catch (...)
++  {
++    return false;
++  }
++}
 +#endif
 +
  // =============================================================================
  // Binary parsing into typed configs
  // =============================================================================
-@@ -223,6 +299,8 @@ std::unique_ptr<nam::ModelConfig> load_wavenet(BinaryReader& r, const float*& we
+@@ -223,6 +436,8 @@ std::unique_ptr<nam::ModelConfig> load_wavenet(BinaryReader& r, const float*& we
    if (has_condition_dsp)
    {
      uint32_t cdsp_weight_count = r.read_u32();
@@ -126,7 +263,7 @@ index 8247a83..85eeac2 100644
  
      // Read condition DSP metadata (48 bytes)
      ParsedMetadata cdsp_pm = read_metadata_block(r);
-@@ -331,6 +409,11 @@ std::unique_ptr<nam::ModelConfig> load_wavenet(BinaryReader& r, const float*& we
+@@ -331,6 +546,11 @@ std::unique_ptr<nam::ModelConfig> load_wavenet(BinaryReader& r, const float*& we
        activation_post_film, layer1x1_post_film, head1x1_post_film);
    }
  
@@ -138,7 +275,7 @@ index 8247a83..85eeac2 100644
    // head_scale is the last weight value, but set_weights_ will overwrite it.
    // Pass 0.0f; set_weights_ will set the correct value from weights.
    wc->head_scale = 0.0f;
-@@ -369,6 +452,8 @@ std::unique_ptr<nam::ModelConfig> load_model(BinaryReader& r, const float*& weig
+@@ -369,6 +589,8 @@ std::unique_ptr<nam::ModelConfig> load_model(BinaryReader& r, const float*& weig
  
  std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
  {
@@ -147,7 +284,7 @@ index 8247a83..85eeac2 100644
    if (size < FILE_HEADER_SIZE + METADATA_BLOCK_SIZE)
      throw std::runtime_error("NAMB: file too small");
  
-@@ -388,11 +473,11 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
+@@ -388,11 +610,11 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
    uint32_t total_file_size = header_reader.read_u32();
    uint32_t weights_offset = header_reader.read_u32();
    uint32_t total_weight_count = header_reader.read_u32();
@@ -161,7 +298,7 @@ index 8247a83..85eeac2 100644
      throw std::runtime_error("NAMB: file truncated (expected " + std::to_string(total_file_size) + " bytes, got "
                               + std::to_string(size) + ")");
  
-@@ -401,9 +486,14 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
+@@ -401,9 +623,16 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
    if (computed_checksum != stored_checksum)
      throw std::runtime_error("NAMB: checksum mismatch");
  
@@ -169,17 +306,47 @@ index 8247a83..85eeac2 100644
 -  size_t expected_weights_end = weights_offset + total_weight_count * sizeof(float);
 -  if (expected_weights_end > total_file_size)
 +  // Validate model and weights sections before doing pointer arithmetic.
++  // nam2namb pads model_block_size up to a 4-byte boundary before weights_offset.
 +  if (weights_offset < MODEL_BLOCK_OFFSET || weights_offset > total_file_size)
 +    throw std::runtime_error("NAMB: invalid weights offset");
-+  if (model_block_size != weights_offset - MODEL_BLOCK_OFFSET)
-+    throw std::runtime_error("NAMB: inconsistent model block size");
 +  if (reinterpret_cast<uintptr_t>(data + weights_offset) % alignof(float) != 0)
 +    throw std::runtime_error("NAMB: weights are not float-aligned");
++  const uint32_t model_region_size = weights_offset - MODEL_BLOCK_OFFSET;
++  if (model_block_size > model_region_size || ((model_block_size + 3u) & ~3u) != model_region_size)
++    throw std::runtime_error("NAMB: inconsistent model block size");
 +  if (total_weight_count > (total_file_size - weights_offset) / sizeof(float))
      throw std::runtime_error("NAMB: weights extend beyond file");
  
    // Read metadata block (at offset 32)
-@@ -429,6 +519,7 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
+@@ -419,7 +648,26 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
+   size_t weight_count = total_weight_count;
+ 
+   // Read model block (at offset 80)
+-  size_t model_data_size = weights_offset - MODEL_BLOCK_OFFSET;
++  size_t model_data_size = model_block_size;
++
++#if defined(NAM_ENABLE_A2_FAST)
++  // Zero-copy fast path for A2 models: avoids heap-allocating WaveNetConfig
++  // vectors and avoids copying the entire weight table (up to 48 KB for A2
++  // standard) into a temporary std::vector<float> before construction.
++  int a2_channels = 0;
++  if (try_match_a2_wavenet_binary(data + MODEL_BLOCK_OFFSET, model_data_size, &a2_channels))
++  {
++    auto dsp = nam::wavenet::a2_fast::create_a2_fast_dsp(a2_channels, weights, weight_count, meta.sample_rate);
++    if (meta.loudness.has_value())
++      dsp->SetLoudness(meta.loudness.value());
++    if (meta.input_level.has_value())
++      dsp->SetInputLevel(meta.input_level.value());
++    if (meta.output_level.has_value())
++      dsp->SetOutputLevel(meta.output_level.value());
++    return dsp;
++  }
++#endif
++
+   BinaryReader model_reader(data + MODEL_BLOCK_OFFSET, model_data_size);
+ 
+   // Load model config, then construct via unified path
+@@ -429,6 +677,7 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const uint8_t* data, size_t size)
    return dsp;
  }
  
@@ -187,7 +354,7 @@ index 8247a83..85eeac2 100644
  std::unique_ptr<nam::DSP> nam::get_dsp_namb(const std::filesystem::path& filename)
  {
    if (!std::filesystem::exists(filename))
-@@ -448,3 +539,4 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const std::filesystem::path& filenam
+@@ -448,3 +697,4 @@ std::unique_ptr<nam::DSP> nam::get_dsp_namb(const std::filesystem::path& filenam
  
    return get_dsp_namb(data.data(), data.size());
  }
@@ -224,10 +391,70 @@ index 4b033c0..77e325d 100644
  /// \brief Load a NAM model from a memory buffer containing .namb data
  /// \param data Pointer to the binary data
 diff --git a/namb/namb_format.h b/namb/namb_format.h
-index f4c791d..8020474 100644
+index f4c791d..40633eb 100644
 --- a/namb/namb_format.h
 +++ b/namb/namb_format.h
-@@ -158,7 +158,7 @@ public:
+@@ -42,25 +42,31 @@ static constexpr uint8_t GATING_BLENDED = 2;
+ // CRC32 (IEEE 802.3 polynomial, same as zlib)
+ // =============================================================================
+ 
+-inline uint32_t crc32_table(uint8_t byte)
++inline uint32_t crc32_update_byte(uint32_t crc, uint8_t byte)
+ {
+-  uint32_t crc = byte;
+-  for (int i = 0; i < 8; i++)
+-  {
+-    if (crc & 1)
+-      crc = (crc >> 1) ^ 0xEDB88320u;
+-    else
+-      crc >>= 1;
+-  }
++  static constexpr uint32_t kNibbleTable[16] = {
++    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
++    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
++    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
++    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
++  };
++  crc ^= byte;
++  crc = (crc >> 4) ^ kNibbleTable[crc & 0x0Fu];
++  crc = (crc >> 4) ^ kNibbleTable[crc & 0x0Fu];
+   return crc;
+ }
+ 
++inline uint32_t crc32_table(uint8_t byte)
++{
++  return crc32_update_byte(0u, byte);
++}
++
+ inline uint32_t crc32(const uint8_t* data, size_t size)
+ {
+   uint32_t crc = 0xFFFFFFFFu;
+   for (size_t i = 0; i < size; i++)
+   {
+-    crc = crc32_table((uint8_t)(crc ^ data[i])) ^ (crc >> 8);
++    crc = crc32_update_byte(crc, data[i]);
+   }
+   return crc ^ 0xFFFFFFFFu;
+ }
+@@ -70,12 +76,11 @@ inline uint32_t compute_file_crc32(const uint8_t* data, size_t size)
+ {
+   // Hash bytes 0..23, then 28..end, skipping the checksum field at offset 24
+   uint32_t crc = 0xFFFFFFFFu;
+-  for (size_t i = 0; i < size; i++)
+-  {
+-    if (i >= 24 && i < 28)
+-      continue; // Skip checksum field
+-    crc = crc32_table((uint8_t)(crc ^ data[i])) ^ (crc >> 8);
+-  }
++  const size_t prefix = size < 24 ? size : 24;
++  for (size_t i = 0; i < prefix; i++)
++    crc = crc32_update_byte(crc, data[i]);
++  for (size_t i = 28; i < size; i++)
++    crc = crc32_update_byte(crc, data[i]);
+   return crc ^ 0xFFFFFFFFu;
+ }
+ 
+@@ -158,7 +163,7 @@ public:
  private:
    void check(size_t n) const
    {
@@ -237,7 +464,7 @@ index f4c791d..8020474 100644
    }
  
 diff --git a/test/test_namb.cpp b/test/test_namb.cpp
-index e679092..52ae852 100644
+index e679092..a6d9869 100644
 --- a/test/test_namb.cpp
 +++ b/test/test_namb.cpp
 @@ -181,6 +181,110 @@ void test_roundtrip()
@@ -330,7 +557,7 @@ index e679092..52ae852 100644
 +{
 +  auto data = minimal_namb(nam::namb::MODEL_BLOCK_OFFSET + 4);
 +  set_u32(data, 12, nam::namb::MODEL_BLOCK_OFFSET + 4);
-+  set_u32(data, 20, 3);
++  set_u32(data, 20, 5);
 +  refresh_checksum(data);
 +  expect_layout_error(data, "model block");
 +}

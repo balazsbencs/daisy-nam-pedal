@@ -68,7 +68,7 @@ C_DEFS = \
   -DNAM_SAMPLE_FLOAT \
   -DNAM_USE_INLINE_GEMM \
   -DNAM_ENABLE_A2_FAST \
-  -DNAM_A2_NANO_ONLY \
+  -DNAM_ENABLE_A2_INT16=1 \
   -DNAM_DISABLE_SLIMMABLE_WAVENET \
   -D__ARM_ARCH_7EM__ \
   -DUSE_ARM_DSP \
@@ -78,10 +78,33 @@ C_DEFS = \
   -DARM_TABLE_BITREVIDX_FLT_64 \
   -DARM_TABLE_TWIDDLECOEF_RFFT_F32_128
 
+# pipe8 schedules 8-cycle/p SMLAD with zero back-to-back loads across K6, K15 and 1x1.
+# A2_K6_PAIRED=1 remains a shorthand for the previous LDRD experiment.
+A2_K6_PAIRED ?= 0
+A2_K6_SCHEDULE ?= $(if $(filter 1,$(A2_K6_PAIRED)),paired,pipe8)
+K6_SCHEDULES = base offset spread paired pipe8
+ifeq ($(filter $(K6_SCHEDULES),$(A2_K6_SCHEDULE)),)
+$(error A2_K6_SCHEDULE must be one of $(K6_SCHEDULES))
+endif
+K6_ID_base = 0
+K6_ID_offset = 1
+K6_ID_spread = 2
+K6_ID_paired = 3
+K6_ID_pipe8 = 4
+C_DEFS += -DNAM_A2_K6_SCHEDULE=$(K6_ID_$(A2_K6_SCHEDULE))
+
+# Optional nano-only build: make A2_NANO_ONLY=1
+A2_NANO_ONLY ?= 0
+ifeq ($(A2_NANO_ONLY),1)
+C_DEFS += -DNAM_A2_NANO_ONLY
+endif
+
 # Profiling build: make AUDIO_DIAGNOSTICS=1
 AUDIO_DIAGNOSTICS ?= 0
 ifeq ($(AUDIO_DIAGNOSTICS),1)
 C_DEFS += -DNAM_ENABLE_AUDIO_DIAGNOSTICS=1
+LDFLAGS += -Wl,--wrap=HAL_DMA_IRQHandler
+CPP_SOURCES += IrBenchmark.cpp
 endif
 
 C_SOURCES += \

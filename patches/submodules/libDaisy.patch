@@ -1,8 +1,32 @@
 diff --git a/core/STM32H750IB_qspi.lds b/core/STM32H750IB_qspi.lds
-index 8e3eb131..57da3abe 100644
+index 8e3eb131..eebacc04 100644
 --- a/core/STM32H750IB_qspi.lds
 +++ b/core/STM32H750IB_qspi.lds
-@@ -52,7 +52,7 @@ SECTIONS
+@@ -36,10 +36,10 @@ SECTIONS
+ 		. = ALIGN(4);
+ 		_stext = .;
+ 
+-		*(.text)
+-		*(.text*)
+-		*(.rodata)
+-		*(.rodata*)
++		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text)
++		*(EXCLUDE_FILE(*arm_rfft_fast_f32.o *arm_cfft_f32.o *arm_cfft_radix8_f32.o *arm_bitreversal2.o) .text*)
++		*(EXCLUDE_FILE(*arm_common_tables.o *arm_const_structs.o) .rodata)
++		*(EXCLUDE_FILE(*arm_common_tables.o *arm_const_structs.o) .rodata*)
+ 		*(.glue_7)
+ 		*(.glue_7t)
+ 		KEEP(*(.init))
+@@ -49,10 +49,16 @@ SECTIONS
+ 
+ 	} > QSPIFLASH
+ 
++	/DISCARD/ :
++	{
++		*(.ARM.exidx.itcmram_text*)
++		*(.ARM.extab.itcmram_text*)
++	}
++
  	.ARM.extab :
  	{
  		. = ALIGN(4);
@@ -11,10 +35,79 @@ index 8e3eb131..57da3abe 100644
  		*(.gnu.linkonce.armextab.*)
  		. = ALIGN(4);
  	} > QSPIFLASH
-@@ -267,4 +267,4 @@ SECTIONS
+@@ -113,6 +119,8 @@ SECTIONS
+ 		PROVIDE(__data_start__ = _sdata);
+ 		*(.data)
+ 		*(.data*)
++		*arm_common_tables.o(.rodata .rodata*)
++		*arm_const_structs.o(.rodata .rodata*)
+ 		. = ALIGN(4);
+ 		_edata = .;
+ 
+@@ -121,6 +129,31 @@ SECTIONS
+ 
+ 	_sidata = LOADADDR(.data);
+ 
++	.itcmram_null_guard (NOLOAD) :
++	{
++		. = . + 32;
++	} > ITCMRAM
++
++	.itcmram_text :
++	{
++		. = ALIGN(4);
++		_sitcm_text = .;
++
++		PROVIDE(__itcm_text_start__ = _sitcm_text);
++		*(.itcmram_text)
++		*(.itcmram_text*)
++		*arm_rfft_fast_f32.o(.text .text*)
++		*arm_cfft_f32.o(.text .text*)
++		*arm_cfft_radix8_f32.o(.text .text*)
++		*arm_bitreversal2.o(.text .text*)
++		. = ALIGN(4);
++		_eitcm_text = .;
++
++		PROVIDE(__itcm_text_end__ = _eitcm_text);
++	} > ITCMRAM AT > QSPIFLASH
++
++	_siitcm_text = LOADADDR(.itcmram_text);
++
+ 	.bss (NOLOAD) :
+ 	{
+ 		. = ALIGN(4);
+@@ -267,4 +300,4 @@ SECTIONS
          libgcc.a ( * )
      }
  
 -}
 \ No newline at end of file
 +}
+diff --git a/core/startup_stm32h750xx.c b/core/startup_stm32h750xx.c
+index c2a3f4c5..9c5476e1 100644
+--- a/core/startup_stm32h750xx.c
++++ b/core/startup_stm32h750xx.c
+@@ -1531,6 +1531,9 @@ int main();
+ 
+ extern void *_sidata, *_sdata, *_edata;
+ extern void *_sbss, *_ebss;
++extern void *_siitcm_text __attribute__((weak));
++extern void *_sitcm_text __attribute__((weak));
++extern void *_eitcm_text __attribute__((weak));
+ 
+ void __attribute__((noreturn)) Reset_Handler()
+ {
+@@ -1544,6 +1547,13 @@ void __attribute__((noreturn)) Reset_Handler()
+ 	for (pSource = &_sidata, pDest = &_sdata; pDest != &_edata; pSource++, pDest++)
+ 		*pDest = *pSource;
+ 
++	if (&_sitcm_text != &_eitcm_text)
++	{
++		for (pSource = &_siitcm_text, pDest = &_sitcm_text; pDest != &_eitcm_text; pSource++, pDest++)
++			*pDest = *pSource;
++		asm volatile ("dsb 0xF\n isb 0xF" ::: "memory");
++	}
++
+ 	for (pDest = &_sbss; pDest != &_ebss; pDest++)
+ 		*pDest = 0;
+ 

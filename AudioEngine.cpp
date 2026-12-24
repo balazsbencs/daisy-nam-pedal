@@ -1,6 +1,12 @@
 #include "AudioEngine.h"
 #include "IRLoader.h"
 
+#if defined(__arm__) && !defined(HOST_BUILD)
+#define NAM_ENG_ITCM __attribute__((section(".itcmram_text")))
+#else
+#define NAM_ENG_ITCM
+#endif
+
 void AudioEngine::Init(size_t block_size, float sample_rate)
 {
     (void)block_size;
@@ -10,7 +16,7 @@ void AudioEngine::Init(size_t block_size, float sample_rate)
     delay_.Init(sample_rate);
 }
 
-void AudioEngine::Process(const float* in, float* out, size_t frames)
+NAM_ENG_ITCM void AudioEngine::Process(const float* in, float* out, size_t frames)
 {
     if (frames > kMaxBlock)
     {
@@ -44,17 +50,26 @@ void AudioEngine::Process(const float* in, float* out, size_t frames)
         scratch_in_[i] = in[i] * gain;
 
 #if NAM_ENABLE_REALTIME_EFFECTS
-    gate_.Process(scratch_in_, frames);
-    compressor_.Process(scratch_in_, frames);
+    if (gate_.Enabled())
+        gate_.Process(scratch_in_, frames);
+    if (compressor_.Enabled())
+        compressor_.Process(scratch_in_, frames);
 #endif
 
     // NAM model stage.
     nam::DSP* model = active_model_.load();
     if (model)
     {
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t nam_t0 = DWT->CYCCNT;
+#endif
         float* inp = scratch_in_;
         float* outp = scratch_out_;
         model->process(&inp, &outp, static_cast<int>(frames));
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t nam_cyc = DWT->CYCCNT - nam_t0;
+        if (nam_cyc > diag_nam_max_cyc_) diag_nam_max_cyc_ = nam_cyc;
+#endif
     }
     else
     {
@@ -66,11 +81,21 @@ void AudioEngine::Process(const float* in, float* out, size_t frames)
     // IR convolution stage.
     IIRConvolver* ir = active_ir_.load();
     if (ir)
+    {
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t ir_t0 = DWT->CYCCNT;
+#endif
         ir->Process(scratch_out_, scratch_out_, frames);
+#if defined(NAM_ENABLE_AUDIO_DIAGNOSTICS) && NAM_ENABLE_AUDIO_DIAGNOSTICS && !defined(HOST_BUILD)
+        uint32_t ir_cyc = DWT->CYCCNT - ir_t0;
+        if (ir_cyc > diag_ir_max_cyc_) diag_ir_max_cyc_ = ir_cyc;
+#endif
+    }
 
 #if NAM_ENABLE_REALTIME_EFFECTS
     eq_.Process(scratch_out_, frames);
-    delay_.Process(scratch_out_, frames);
+    if (delay_.Enabled())
+        delay_.Process(scratch_out_, frames);
 #endif
 
     // Apply output volume and write result.

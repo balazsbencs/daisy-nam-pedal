@@ -2,6 +2,12 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__arm__) && !defined(HOST_BUILD)
+#define NAM_EQ_ITCM __attribute__((section(".itcmram_text")))
+#else
+#define NAM_EQ_ITCM
+#endif
+
 void Eq3::Reset(float sample_rate)
 {
     sample_rate_ = sample_rate;
@@ -48,7 +54,7 @@ void Eq3::Publish()
     idx_.store(next, std::memory_order_release);
 }
 
-void Eq3::Process(float* buf, size_t n)
+NAM_EQ_ITCM void Eq3::Process(float* buf, size_t n)
 {
     const uint32_t process_state = process_state_.load(std::memory_order_acquire);
     const uint32_t generation = process_state & ~1u;

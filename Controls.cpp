@@ -75,6 +75,9 @@ ControlEvent Controls::Process()
     return ev;
 }
 
+#if defined(__arm__) && !defined(HOST_BUILD)
+__attribute__((section(".itcmram_text")))
+#endif
 void Controls::PollEncodersIsr()
 {
     enc2_.PollIsr();

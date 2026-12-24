@@ -34,4 +34,7 @@ private:
     const NamDataEntry* entries_[kMaxModels] = {};
     uint8_t            count_   = 0;
     uint8_t            current_ = 0;
+    bool               has_loaded_ = false;
+    float              loaded_sample_rate_ = 0.0f;
+    size_t             loaded_block_size_  = 0;
 };

@@ -4,6 +4,12 @@
 #include <cmath>
 #endif
 
+#if defined(__arm__) && !defined(HOST_BUILD)
+#define NAM_FFT_ITCM __attribute__((section(".itcmram_text")))
+#else
+#define NAM_FFT_ITCM
+#endif
+
 bool RealFft128::Init()
 {
 #ifdef HOST_BUILD
@@ -14,7 +20,7 @@ bool RealFft128::Init()
     return ready_;
 }
 
-void RealFft128::Forward(float* time_data, float* packed_spectrum)
+NAM_FFT_ITCM void RealFft128::Forward(float* time_data, float* packed_spectrum)
 {
 #ifdef HOST_BUILD
     constexpr double kPi = 3.14159265358979323846;
@@ -44,7 +50,7 @@ void RealFft128::Forward(float* time_data, float* packed_spectrum)
 #endif
 }
 
-void RealFft128::Inverse(float* packed_spectrum, float* time_data)
+NAM_FFT_ITCM void RealFft128::Inverse(float* packed_spectrum, float* time_data)
 {
 #ifdef HOST_BUILD
     constexpr double kPi = 3.14159265358979323846;

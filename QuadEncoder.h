@@ -30,6 +30,10 @@ public:
 
 private:
     daisy::GPIO gpio_a_, gpio_b_;
+    const volatile uint32_t* idr_a_ = nullptr;
+    const volatile uint32_t* idr_b_ = nullptr;
+    uint32_t mask_a_ = 0;
+    uint32_t mask_b_ = 0;
     uint8_t ah_ = 0xFFu;
     uint8_t bh_ = 0xFFu;
     std::atomic<int32_t> accum_{0};  // ISR writes (fetch_add), main loop drains

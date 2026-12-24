@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 static int g_pass = 0;
 static int g_fail = 0;

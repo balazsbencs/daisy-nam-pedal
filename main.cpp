@@ -24,6 +24,13 @@
 #include "sys/system.h"
 #include <cstring>
 
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+#include <algorithm>
+#include <atomic>
+#include "stm32h7xx_hal.h"
+#include "IrBenchmark.h"
+#endif
+
 using namespace daisy;
 
 #ifndef NAM_ENABLE_AUDIO_DIAGNOSTICS
@@ -63,6 +70,48 @@ static bool    preset_dirty  = false; // unsaved live-edit changes
 static volatile uint32_t cb_count   = 0;
 static volatile uint32_t cb_max_cyc = 0;
 
+static volatile uint32_t skipped_blocks = 0;
+static volatile uint32_t irq_peak = 0;
+static volatile uint32_t irq_overruns = 0;
+static volatile uint32_t irq_gaps = 0;
+static uint32_t block_cycles = 480000;
+static uint32_t irq_samples[1000];
+static std::atomic<uint32_t> sample_count{0};
+// USB can miss early messages. Save the text, never rerun the model
+// benchmarks once the audio interrupt owns the DSP state.
+static char boot_k6[128] = {};
+static char boot_a2[128] = {};
+
+// libDaisy dispatches both SAI1 streams through HAL. Time only the handler
+// that actually calls AudioCallback, including deinterleave and conversion.
+extern "C" void __real_HAL_DMA_IRQHandler(DMA_HandleTypeDef*);
+extern "C" __attribute__((section(".itcmram_text")))
+void __wrap_HAL_DMA_IRQHandler(DMA_HandleTypeDef* dma)
+{
+    if (dma->Instance != DMA1_Stream0 && dma->Instance != DMA1_Stream1)
+        return __real_HAL_DMA_IRQHandler(dma);
+
+    const uint32_t start = DWT->CYCCNT;
+    const uint32_t before = cb_count;
+    const uint32_t skipped = skipped_blocks;
+    __real_HAL_DMA_IRQHandler(dma);
+    const uint32_t elapsed = DWT->CYCCNT - start;
+    if (before == cb_count) return;
+
+    static uint32_t previous = 0;
+    if (previous && start - previous > block_cycles + block_cycles / 2)
+        ++irq_gaps; // Late arrival, not proof of a dropped DMA buffer.
+    previous = start;
+    if (elapsed > irq_peak) irq_peak = elapsed;
+    if (elapsed >= block_cycles) ++irq_overruns;
+    const uint32_t count = sample_count.load(std::memory_order_relaxed);
+    if (skipped == skipped_blocks && count < 1000)
+    {
+        irq_samples[count] = elapsed;
+        sample_count.store(count + 1, std::memory_order_release);
+    }
+}
+
 // Heap split — how much of the active heap lives in SRAM vs spilled SDRAM
 // (defined in SdramHeap.cpp). Lets us confirm models land where expected.
 extern "C" volatile uint32_t g_sram_heap_used;
@@ -88,9 +137,6 @@ static void UsbReceiveCallback(uint8_t* buffer, uint32_t* length)
         System::ResetToBootloader(System::BootloaderMode::DAISY_INFINITE_TIMEOUT);
 }
 
-#if NAM_ENABLE_AUDIO_DIAGNOSTICS
-static constexpr uint32_t kCbOverloadCyc = (480000u * 9) / 10;
-#endif
 static bool audio_overload = false;
 
 // ---------------------------------------------------------------------------
@@ -122,9 +168,15 @@ static uint8_t              ir_count = 0;
 static Ui::EditState edit_state     = {};
 static uint8_t       edit_preset_idx = 0;
 
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+extern "C" void nam_a2_run_k6_bench(void* dsp, char* out_buf, size_t out_cap);
+extern "C" void nam_a2_run_substage_bench(void* dsp, char* out_buf, size_t out_cap);
+#endif
+
 // ---------------------------------------------------------------------------
-// Audio callback — runs every 1 ms, must be deterministic
+// Audio callback — runs every 1 ms, must be deterministic (placed in ITCM)
 // ---------------------------------------------------------------------------
+__attribute__((section(".itcmram_text")))
 static void AudioCallback(AudioHandle::InputBuffer  in,
                           AudioHandle::OutputBuffer out,
                           size_t                    frames)
@@ -140,21 +192,12 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
     // never dropped by main-loop/display stalls. Runs before any early return.
     controls.PollEncodersIsr();
 
-    float mono_in[hw::AUDIO_BLOCK_SIZE];
-    float mono_out[hw::AUDIO_BLOCK_SIZE];
-    for (size_t i = 0; i < frames; ++i)
-    {
-        mono_in[i] = in[0][i];
-#if NAM_ENABLE_AUDIO_DIAGNOSTICS
-        float magnitude = mono_in[i] < 0.0f ? -mono_in[i] : mono_in[i];
-        if(magnitude > diag_input_peak)
-            diag_input_peak = magnitude;
-#endif
-    }
+    const float* mono_in = in[0];
+    float*       mono_out = out[0];
 
     // Tuner mode: feed the detector the dry input and mute the outputs. Skip
     // the entire amp/effects path.
-    if (tuner_active)
+    if (__builtin_expect(tuner_active, 0))
     {
         tuner_detector.PushAudioBlock(mono_in, frames);
         for (size_t i = 0; i < frames; ++i)
@@ -206,12 +249,36 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
     }
     else
     {
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        // In diagnostic builds only: if a block overruns the 1 ms deadline,
+        // back off for 4 blocks (4 ms) so main() / USB serial is never starved
+        // and can always report the exact over-budget cpu_peak measurement.
+        static uint8_t diag_backoff = 0;
+        if (diag_backoff > 0)
+        {
+            --diag_backoff;
+            ++skipped_blocks;
+            for (size_t i = 0; i < frames; ++i)
+                mono_out[i] = 0.0f;
+        }
+        else
+        {
+            audio_engine.Process(mono_in, mono_out, frames);
+            if ((DWT->CYCCNT - t0) > block_cycles - block_cycles / 96u)
+                diag_backoff = 4;
+        }
+#else
         audio_engine.Process(mono_in, mono_out, frames);
+#endif
     }
 
+    float* out1 = out[1];
     for (size_t i = 0; i < frames; ++i)
     {
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        float in_mag = mono_in[i] < 0.0f ? -mono_in[i] : mono_in[i];
+        if (in_mag > diag_input_peak)
+            diag_input_peak = in_mag;
         float output_magnitude = mono_out[i] < 0.0f ? -mono_out[i] : mono_out[i];
         float diff = mono_out[i] - mono_in[i];
         float diff_magnitude = diff < 0.0f ? -diff : diff;
@@ -220,7 +287,7 @@ static void AudioCallback(AudioHandle::InputBuffer  in,
         if(diff_magnitude > diag_diff_peak)
             diag_diff_peak = diff_magnitude;
 #endif
-        out[0][i] = out[1][i] = mono_out[i];
+        out1[i] = mono_out[i];
     }
 
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
@@ -245,7 +312,7 @@ static void LogActivePreset()
         p.ir_name[0]    ? p.ir_name    : "(off)",
         audio_engine.HasModel() ? 1 : 0,
         audio_engine.GetBypass() ? 1 : 0,
-        model_failed ? "  <-- model unsupported (not a 3ch A2 nano), bypassed" : "");
+        model_failed ? "  <-- model failed to load or unsupported, bypassed" : "");
 }
 
 static void BuildNamePointers()
@@ -395,6 +462,9 @@ int main()
 
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    static_assert(hw::AUDIO_SAMPLE_RATE == 1000 * hw::AUDIO_BLOCK_SIZE, "diagnostics assume a 1 ms block");
+    block_cycles = SystemCoreClock / 1000u;
+    daisy_seed.PrintLine("Audio budget: %lu cycles/block", (unsigned long)block_cycles);
     DWT->CYCCNT = 0;
     DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
 #endif
@@ -442,8 +512,59 @@ int main()
         if constexpr (kDisableIrForTiming)
             delete audio_engine.SwapIR(nullptr);
         daisy_seed.PrintLine("Preset 0 loaded.");
+        System::Delay(50);
         if constexpr (kDisableIrForTiming)
             daisy_seed.PrintLine("IR disabled for NAM+EQ timing probe.");
+#if NAM_ENABLE_AUDIO_DIAGNOSTICS
+        // Synchronous 2-block benchmark before StartAudio() so USB serial always
+        // reports exact cold/warm NAM+IR cycle counts even if a model overruns.
+        {
+            float bench_in[hw::AUDIO_BLOCK_SIZE] = {};
+            float bench_out[hw::AUDIO_BLOCK_SIZE] = {};
+            for (int run = 0; run < 2; ++run)
+            {
+                audio_engine.ConsumeMaxNamCycles();
+                audio_engine.ConsumeMaxIrCycles();
+                uint32_t bt0 = DWT->CYCCNT;
+                audio_engine.Process(bench_in, bench_out, hw::AUDIO_BLOCK_SIZE);
+                uint32_t btot = DWT->CYCCNT - bt0;
+                uint32_t bnam = audio_engine.ConsumeMaxNamCycles();
+                uint32_t bir  = audio_engine.ConsumeMaxIrCycles();
+                daisy_seed.PrintLine("Bench[%d]: tot=%.3fms nam=%.3f ir=%.3f",
+                    run,
+                    static_cast<double>(btot) / block_cycles,
+                    static_cast<double>(bnam) / block_cycles,
+                    static_cast<double>(bir) / block_cycles);
+                System::Delay(50);
+            }
+            const auto* entry = storage.FindEntry(NAM_ENTRY_IR, presets.ActivePreset().ir_name);
+            if (entry && entry->length % sizeof(float) == 0)
+            {
+                const auto* taps = reinterpret_cast<const float*>(storage.BlobPtr(entry));
+                IrBenchmarkResult result{};
+                const size_t count = entry->length / sizeof(float);
+                if (BenchmarkIr(taps, count, result))
+                    daisy_seed.PrintLine("IR %u taps, mean cycles: FFT=%lu Q15=%lu SNR=%.1fdB",
+                        (unsigned)count, (unsigned long)result.fft_cycles,
+                        (unsigned long)result.fir_cycles, result.snr_db);
+            }
+            nam_a2_run_k6_bench(audio_engine.ActiveModel(), boot_k6, sizeof(boot_k6));
+            if (boot_k6[0])
+            {
+                daisy_seed.PrintLine("%s", boot_k6);
+                System::Delay(50);
+            }
+            nam_a2_run_substage_bench(audio_engine.ActiveModel(), boot_a2, sizeof(boot_a2));
+            if (boot_a2[0])
+            {
+                daisy_seed.PrintLine("%s", boot_a2);
+                System::Delay(50);
+            }
+            daisy_seed.PrintLine("Heap: sram=%luK sdram=%luK",
+                (unsigned long)(g_sram_heap_used / 1024),
+                (unsigned long)(g_sdram_heap_used / 1024));
+        }
+#endif
         System::Delay(200);
     }
 
@@ -492,6 +613,9 @@ int main()
     uint32_t now = System::GetNow();
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
     uint32_t last_diag_ms = now;
+    uint32_t last_diag_tick = System::GetTick();
+    uint32_t last_count = cb_count;
+    unsigned diag_report = 0;
 #endif
     uint32_t last_perf_refresh_ms = now;
     uint32_t last_tuner_refresh_ms = now;
@@ -838,26 +962,50 @@ int main()
 #if NAM_ENABLE_AUDIO_DIAGNOSTICS
         if (now - last_diag_ms >= 1000)
         {
-            float cb_ms = static_cast<float>(cb_max_cyc) / 480000.0f;
-            audio_overload = (cb_max_cyc > kCbOverloadCyc);
-            float input_peak = diag_input_peak;
-            float output_peak = diag_output_peak;
-            float diff_peak = diag_diff_peak;
+            // Snapshot and clear before printing. USB can take several blocks.
+            const uint32_t mask = __get_PRIMASK();
+            __disable_irq();
+            const uint32_t tick = System::GetTick();
+            const uint32_t count = cb_count;
+            const uint32_t cb = cb_max_cyc, irq = irq_peak;
+            const uint32_t nam = audio_engine.ConsumeMaxNamCycles();
+            const uint32_t ir = audio_engine.ConsumeMaxIrCycles();
+            const uint32_t over = irq_overruns, gaps = irq_gaps, skipped = skipped_blocks;
+            const float input_peak = diag_input_peak, output_peak = diag_output_peak;
+            cb_max_cyc = 0;
+            irq_peak = 0;
             diag_input_peak = 0.0f;
             diag_output_peak = 0.0f;
             diag_diff_peak = 0.0f;
-            daisy_seed.PrintLine("cb=%lu  cpu_peak=%.3fms%s  in=%.4f  out=%.4f  diff=%.4f  gain=%.2f  vol=%.2f  bypass=%s  heap=%luK/sdram=%luK",
-                (unsigned long)cb_count, cb_ms,
-                audio_overload ? "  !OVERLOAD" : "",
-                (double)input_peak,
-                (double)output_peak,
-                (double)diff_peak,
-                (double)audio_engine.GetInputGain(),
-                (double)audio_engine.GetOutputVol(),
-                audio_engine.GetBypass() ? "Y" : "N",
-                (unsigned long)(g_sram_heap_used / 1024),
+            __set_PRIMASK(mask);
+
+            const double us = 1000.0 / block_cycles;
+            const double dt = (tick - last_diag_tick) * 1000.0 / System::GetTickFreq();
+            audio_overload = irq > block_cycles * 9 / 10;
+            daisy_seed.PrintLine("cb=%lu +%lu/%.1fms peak=%.1fus irq=%.1fus nam=%.1f ir=%.1f%s",
+                (unsigned long)count, (unsigned long)(count - last_count), dt,
+                cb * us, irq * us, nam * us, ir * us, audio_overload ? " !OVL" : "");
+            daisy_seed.PrintLine("over=%lu gaps=%lu skipped=%lu in=%.3f out=%.3f mem=%luK/%luK",
+                (unsigned long)over, (unsigned long)gaps, (unsigned long)skipped,
+                (double)input_peak, (double)output_peak, (unsigned long)(g_sram_heap_used / 1024),
                 (unsigned long)(g_sdram_heap_used / 1024));
-            cb_max_cyc   = 0;
+            if (sample_count.load(std::memory_order_acquire) == 1000)
+            {
+                // ISR leaves a full buffer untouched until we release it.
+                std::sort(irq_samples, irq_samples + 1000);
+                daisy_seed.PrintLine("IRQ(us) n=1000 p50=%.1f p99=%.1f max=%.1f",
+                    irq_samples[499] * us, irq_samples[989] * us, irq_samples[999] * us);
+                sample_count.store(0, std::memory_order_release);
+            }
+            // Stagger the cached lines across reports 2 and 3, then repeat
+            // every ten reports for terminals that connect later.
+            diag_report = (diag_report + 1) % 10;
+            if (diag_report == 2 && boot_k6[0])
+                daisy_seed.PrintLine("Boot %.120s", boot_k6);
+            if (diag_report == 3 && boot_a2[0])
+                daisy_seed.PrintLine("Boot %.120s", boot_a2);
+            last_diag_tick = tick;
+            last_count = count;
             last_diag_ms = now;
         }
 #endif
