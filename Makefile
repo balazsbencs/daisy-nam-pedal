@@ -78,11 +78,11 @@ C_DEFS = \
   -DARM_TABLE_BITREVIDX_FLT_64 \
   -DARM_TABLE_TWIDDLECOEF_RFFT_F32_128
 
-# Offset and spread tied on the board. Default to the simpler offset loop.
+# pipe8 schedules 8-cycle/p SMLAD with zero back-to-back loads across K6, K15 and 1x1.
 # A2_K6_PAIRED=1 remains a shorthand for the previous LDRD experiment.
 A2_K6_PAIRED ?= 0
-A2_K6_SCHEDULE ?= $(if $(filter 1,$(A2_K6_PAIRED)),paired,offset)
-K6_SCHEDULES = base offset spread paired
+A2_K6_SCHEDULE ?= $(if $(filter 1,$(A2_K6_PAIRED)),paired,pipe8)
+K6_SCHEDULES = base offset spread paired pipe8
 ifeq ($(filter $(K6_SCHEDULES),$(A2_K6_SCHEDULE)),)
 $(error A2_K6_SCHEDULE must be one of $(K6_SCHEDULES))
 endif
@@ -90,6 +90,7 @@ K6_ID_base = 0
 K6_ID_offset = 1
 K6_ID_spread = 2
 K6_ID_paired = 3
+K6_ID_pipe8 = 4
 C_DEFS += -DNAM_A2_K6_SCHEDULE=$(K6_ID_$(A2_K6_SCHEDULE))
 
 # Optional nano-only build: make A2_NANO_ONLY=1

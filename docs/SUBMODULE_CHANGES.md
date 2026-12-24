@@ -91,22 +91,25 @@ For STM32H750 Cortex-M7 realtime performance:
   for both DTCM and heap histories. The paired schedule executed fewer
   instructions in emulation but took more cycles on the board.
 
-Select the live K6 loop at build time with `A2_K6_SCHEDULE`. All four
+Select the live K6 loop at build time with `A2_K6_SCHEDULE`. All five
 schedules use the same weights and arithmetic.
 
 | Build value | Serial label | Load order |
 |---|---|---|
 | `base` | `LDR` | Original single loads with a weight pointer advance between taps |
-| `offset` (default) | `offset` | Advance once after tap three, prepare the first history address during the input mix and interleave a weight load with each tap transition |
+| `offset` | `offset` | Advance once after tap three, prepare the first history address during the input mix and interleave a weight load with each tap transition |
 | `spread` | `spread` | Same as offset, with an independent SMLAD between the second weight and second frame loads |
+| `pipe8` (default) | `pipe8` | 8-cycle/pair SMLAD schedule with zero back-to-back loads and paired `d5`/`d6`/`d1` VMOVs; also used in K15 and 1×1 kernels |
 | `paired` | `LDRD` | Load two packed weights at once, also selectable with `A2_K6_PAIRED=1` |
 
 On preset 0 with full A2 and a near-silent input, the median of four
 1,000-interrupt batch p99 values was 938.9 µs for `base`, 932.9 µs for
 `offset` and 932.8 µs for `spread`. All three runs reported zero overruns,
-gaps and skipped blocks. The difference between `offset` and `spread`
-was smaller than the variation between batches, so the firmware uses
-the simpler `offset` schedule. Retest with other presets and input levels.
+gaps and skipped blocks. `pipe8` eliminates the back-to-back weight/frame
+load pair at the start of each `p` iteration across K6, K15 and 1×1, removes
+the stack `xq` spill from `conv_layer_k6_c12_hshadd` via `d8`, and uses a
+single jump-table epilogue dispatch in `conv_op_k15`. Retest `pipe8` on
+hardware across presets and input levels.
 
 #### Testing and timing full A2
 
@@ -118,7 +121,7 @@ Use a separate build directory for each configuration. Changing make variables
 alone does not force the existing objects to rebuild.
 
 ```sh
-for schedule in base offset spread; do
+for schedule in base offset pipe8; do
     make -j3 BUILD_DIR=build/k6-$schedule AUDIO_DIAGNOSTICS=1 A2_K6_SCHEDULE=$schedule
     python3 tests/check_a2_arm.py build/k6-$schedule/NamPlatform.elf
 done
@@ -130,8 +133,8 @@ results in emulation, including K6 ring wraps, short blocks, first and last
 layers, variable shifts and both merged head modes. Measure cycles on the
 board with an eight-channel preset.
 
-Each diagnostic build compares all four schedules at boot. The `K6 cyc`
-line reports cycles per layer in the order `LDR/offset/spread/LDRD`.
+Each diagnostic build compares four schedules at boot. The `K6 cyc`
+line reports cycles per layer in the order `LDR/offset/pipe8/LDRD`.
 The `d` group uses the first DTCM history and `h` uses the first heap
 history. Zero indicates an absent memory placement. Lower is better.
 The benchmark runs the same four-output-pair kernel without a head update

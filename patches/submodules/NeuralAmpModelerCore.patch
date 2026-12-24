@@ -5,11 +5,11 @@ index d21f36a..9cfa1ae 100644
 @@ -15,6 +15,8 @@ endforeach()
  set(_nam_project_version "${_nam_version_MAJOR}.${_nam_version_MINOR}.${_nam_version_PATCH}")
  project(NAM VERSION "${_nam_project_version}")
-
+ 
 +add_compile_definitions(HOST_BUILD)
 +
  set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
-
+ 
  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 diff --git a/NAM/dsp.cpp b/NAM/dsp.cpp
 index 0aea735..4b2e384 100644
@@ -27,13 +27,13 @@ index 0aea735..4b2e384 100644
 @@ -17,7 +15,10 @@ constexpr const long _INPUT_BUFFER_SAFETY_FACTOR = 32;
  namespace
  {
-
+ 
 -thread_local bool gPrewarmOnResetDefault = true;
 +#ifdef HOST_BUILD
 +thread_local
 +#endif
 +bool gPrewarmOnResetDefault = true;
-
+ 
  class ScopedDSPPrewarmOnReset
  {
 diff --git a/NAM/get_dsp.h b/NAM/get_dsp.h
@@ -42,7 +42,7 @@ index c9e7941..c446404 100644
 +++ b/NAM/get_dsp.h
 @@ -1,6 +1,9 @@
  #pragma once
-
+ 
 +#ifdef HOST_BUILD
  #include <fstream>
 +#include <filesystem>
@@ -53,14 +53,14 @@ index c9e7941..c446404 100644
 @@ -77,35 +80,24 @@ struct DspLoadOptions
    std::optional<bool> prewarm = std::nullopt;
  };
-
+ 
 +#ifdef HOST_BUILD
  /// \brief Get NAM from a .nam file at the provided location
 -/// \param config_filename Path to the .nam model file
 -/// \param options Loading options
 -/// \return Unique pointer to a DSP object
  std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, DspLoadOptions options = DspLoadOptions());
-
+ 
 -/// \brief Get NAM from a provided configuration struct
 -/// \param conf DSP data structure containing model configuration and weights
 -/// \param options Loading options
@@ -76,7 +76,7 @@ index c9e7941..c446404 100644
 -/// \return Unique pointer to a DSP object
  std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspData& returnedConfig,
                               DspLoadOptions options = DspLoadOptions());
-
+ 
 -/// \brief Get NAM from a provided configuration JSON object
 -/// \param config JSON configuration object
 -/// \param returnedConfig Output parameter that will be filled with the model data
@@ -92,13 +92,13 @@ index c9e7941..c446404 100644
 +/// \param options Loading options
 +/// \return Unique pointer to a DSP object
 +std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options = DspLoadOptions());
-
+ 
  /// \brief Get NAM from a provided configuration JSON object (convenience overload)
  /// \param config JSON configuration object
 @@ -113,8 +105,10 @@ std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, dspData& returnedConf
  /// \return Unique pointer to a DSP object
  std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, DspLoadOptions options = DspLoadOptions());
-
+ 
 +#ifdef HOST_BUILD
  /// \brief Get sample rate from a .nam file
  /// \param j JSON object from the .nam file
@@ -107,11 +107,11 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..453cc95 100644
+index 33af67a..5cdbe3f 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
-
+ 
    // Ring-buffer strategy:
    //   0 = linear memmove-rewind (variable worst-case latency, sporadic spikes)
 -  //   1 = pow2 + tail mirror (constant per-block work, branchless reads)
@@ -146,7 +146,7 @@ index 33af67a..453cc95 100644
 +    #define NAM_A2_DTCM
 +    #define NAM_A2_USE_ARM_ASM 0
    #endif
-
+ 
    #include "a2_fast.h"
 @@ -14,16 +38,22 @@
    #include <array>
@@ -164,18 +164,18 @@ index 33af67a..453cc95 100644
 +  #include <type_traits>
    #include <utility>
    #include <vector>
-
+ 
 -  #include <Eigen/Dense>
 +  #if !NAM_ENABLE_A2_INT16
 +    #include <Eigen/Dense>
 +  #endif
-
+ 
    #include "../dsp.h"
-
+ 
 @@ -37,22 +67,89 @@ namespace a2_fast
  namespace
  {
-
+ 
 +// -----------------------------------------------------------------------------
 +// Optional zero-wait-state DTCM scratch pool on Cortex-M7.
 +// Holds hot weights, working buffers, and small-layer histories for the active
@@ -280,7 +280,7 @@ index 33af67a..453cc95 100644
 @@ -62,10 +159,14 @@ public:
    static constexpr int kBottleneck = Channels;
    static constexpr int kHeadIn = Channels;
-
+ 
 -  A2FastModel(std::vector<float> weights, double expected_sample_rate);
 +  A2FastModel(const float* weights, size_t weight_count, double expected_sample_rate);
 +  A2FastModel(std::vector<float> weights, double expected_sample_rate)
@@ -288,24 +288,24 @@ index 33af67a..453cc95 100644
 +  {
 +  }
    ~A2FastModel() override = default;
-
+ 
 -  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
 +  NAM_A2_ITCM void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
    int GetPrewarmSamples() override { return _prewarm_samples; }
-
+ 
  protected:
 @@ -80,7 +181,7 @@ private:
-
+ 
      // Dilated conv (Channels -> Bottleneck), column-major per tap.
      // Flat size = kernel_size * Channels * Bottleneck.
 -    std::vector<float> conv_w;
 +    float* conv_w = nullptr;
      std::array<float, Channels> conv_b{};
-
+ 
      // Input mixin (cond_size=1 -> Bottleneck), no bias.
 @@ -91,96 +192,313 @@ private:
      std::array<float, Channels> l1x1_b{};
-
+ 
      // Conv1D input history ring buffer, column-major (Channels rows).
 -    // Points into A2FastModel::_history_arena; do not free.
 +    // Points into DTCM pool or _history_arena; do not free.
@@ -328,18 +328,18 @@ index 33af67a..453cc95 100644
      int write_pos = 0;
    #endif
    };
-
+ 
 +  DtcmPoolLease _dtcm;
 +  size_t _dtcm_weights_mark = 0; // not used directly; weights allocated once in ctor
 +
    std::array<Layer, kNumLayers> _layers;
-
+ 
 +  // Backing store for conv weights if DTCM pool is unavailable.
 +  std::vector<float> _conv_w_heap;
 +
    // Rechannel (input_size=1 -> Channels), no bias.
    std::array<float, Channels> _rechannel_w{};
-
+ 
 -  // Head rechannel (Bottleneck -> 1), kernel=16, bias. Column-major per tap.
 -  // At each tap, matrix is (1 × Channels) col-major -> Channels floats.
 +  // Head rechannel (Bottleneck -> 1), kernel=16, bias.
@@ -349,7 +349,7 @@ index 33af67a..453cc95 100644
 -  // Head scale is stored as the trailing float in the weights stream (the generic
 -  // WaveNet reads it the same way, overriding the JSON head_scale field).
    float _head_scale = 1.0f;
-
+ 
 -  // Head ring buffer (Channels rows, col-major). Same ring layout as per-layer.
 -  std::vector<float> _head_history;
 -  #if NAM_A2_RING_MODE == 1
@@ -364,14 +364,14 @@ index 33af67a..453cc95 100644
 -  int _head_history_cols = 0;
 -  int _head_write_pos = 0;
 -  #endif
-
+ 
 -  // Single contiguous allocation for all 23 layers' history buffers.
 -  // Placing them in one arena rather than 23 separate vectors distributes
 -  // their base addresses across cache sets, reducing L1 set-conflict misses
 -  // on narrow caches (e.g. Cortex-A8 with 16KB / 4-way = 4KB set stride).
 +  // Contiguous heap arena for layer histories that don't fit in DTCM.
    std::vector<float> _history_arena;
-
+ 
    // Working buffers (all Channels rows, max_buffer_size cols, col-major).
 -  std::vector<float> _layer_in; // current layer input / next layer input (in-place residual)
 -  std::vector<float> _z; // per-layer conv output accumulator (tap-major)
@@ -385,9 +385,9 @@ index 33af67a..453cc95 100644
 +  std::vector<float> _cond;
 +  std::vector<float> _head_out;
 +#endif
-
+ 
    int _prewarm_samples = 0;
-
+ 
 -  void _load_weights(std::vector<float>& weights);
 -  void _ring_write(Layer& L, int num_frames);
 -  void _layer_forward(int layer_idx, const float* cond, int num_frames, bool is_first, bool is_last, int head_wp);
@@ -626,7 +626,7 @@ index 33af67a..453cc95 100644
 +    }
 +  }
  };
-
+ 
  // -----------------------------------------------------------------------------
  // Construction
  // -----------------------------------------------------------------------------
@@ -657,16 +657,16 @@ index 33af67a..453cc95 100644
 +    _layers[i].conv_w = conv_w_base + w_off;
 +    w_off += static_cast<size_t>(kKernelSizes[i]) * Channels * Channels;
    }
-
+ 
 -  _load_weights(weights);
 +  _load_weights(weights, weight_count);
-
+ 
    int prewarm = 0;
    for (int i = 0; i < kNumLayers; i++)
 @@ -189,35 +507,19 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
    _prewarm_samples = prewarm;
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// Weight loader
 -//
@@ -691,7 +691,7 @@ index 33af67a..453cc95 100644
 -  const auto end = weights.end();
 +  if (!weights)
 +    throw std::runtime_error("A2FastModel: null weights pointer");
-
+ 
 +  size_t pos = 0;
    auto take = [&]() -> float {
 -    if (it == end)
@@ -700,15 +700,15 @@ index 33af67a..453cc95 100644
 -    return *it++;
 +    return weights[pos++];
    };
-
+ 
 -  // Rechannel: 1 -> Channels, no bias. Read order: for i in Channels: for j in 1.
    for (int i = 0; i < Channels; i++)
      _rechannel_w[i] = take();
-
+ 
 @@ -226,12 +528,9 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
      Layer& L = _layers[li];
      const int K = L.kernel_size;
-
+ 
 -    // Conv1D: Channels -> Bottleneck, kernel=K, bias.
 -    // Read order: for i in Bottleneck: for j in Channels: for k in K.
 -    // Store at conv_w[k * C * B + j * B + i] (col-major (B × C) per tap).
@@ -723,11 +723,11 @@ index 33af67a..453cc95 100644
 @@ -242,15 +541,12 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
      for (int i = 0; i < Channels; i++)
        L.conv_b[i] = take();
-
+ 
 -    // Input mixin: 1 -> Bottleneck, no bias. Read order: for i in Bottleneck: for j in 1.
      for (int i = 0; i < Channels; i++)
        L.mixin_w[i] = take();
-
+ 
 -    // layer1x1: Bottleneck -> Channels, with bias. Read order: for i in Channels: for j in Bottleneck.
 -    // Store at l1x1_w[j * Channels + i] (col-major Channels × Bottleneck).
 -    for (int i = 0; i < Channels; i++) // row (out = Channels)
@@ -741,7 +741,7 @@ index 33af67a..453cc95 100644
 @@ -259,9 +555,6 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
        L.l1x1_b[i] = take();
    }
-
+ 
 -  // Head rechannel: Bottleneck -> 1, kernel=16, bias.
 -  // Read order: for i in 1: for j in Bottleneck: for k in 16.
 -  // Store at _head_w[k][j] (row=0 since out=1, column-major => just Channels floats per tap).
@@ -755,7 +755,7 @@ index 33af67a..453cc95 100644
 -
 -  // Matches WaveNet::set_weights_: the last value in the stream is head_scale.
    _head_scale = take();
-
+ 
 -  if (it != end)
 +  if (pos != weight_count)
    {
@@ -765,7 +765,7 @@ index 33af67a..453cc95 100644
      throw std::runtime_error(ss.str());
    }
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// Buffer sizing
 -// -----------------------------------------------------------------------------
@@ -785,7 +785,7 @@ index 33af67a..453cc95 100644
  void A2FastModel<Channels>::SetMaxBufferSize(int maxBufferSize)
  {
    DSP::SetMaxBufferSize(maxBufferSize);
-
+ 
 -  _layer_in.assign(static_cast<size_t>(Channels) * maxBufferSize, 0.0f);
 -  _z.assign(static_cast<size_t>(Channels) * maxBufferSize, 0.0f);
 +  const size_t work_elems = static_cast<size_t>(Channels) * maxBufferSize;
@@ -835,7 +835,7 @@ index 33af67a..453cc95 100644
 +    _head_history_ptr = _head_history_heap.data();
 +  }
 +  _head_write_pos = head_lookback;
-
+ 
 -  // Compute per-layer slot sizes, then allocate one contiguous arena.
    std::array<size_t, kNumLayers> slot_sizes{};
 -  size_t arena_total = 0;
@@ -900,7 +900,7 @@ index 33af67a..453cc95 100644
 -  _head_write_pos = head_lookback;
 -  #endif
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// Ring-write helpers.
 -//   Mode 1: pow2 + tail mirror, mirror-on-demand. Reads in _layer_forward_k
@@ -925,7 +925,7 @@ index 33af67a..453cc95 100644
 @@ -371,8 +689,6 @@ void A2FastModel<Channels>::_ring_write(Layer& L, int num_frames)
    }
    const int new_wp = (wp + num_frames) & L.pow2_mask;
-
+ 
 -  // Mirror-on-demand: for each tap, predict the read range in the next call
 -  // and mirror only the columns that would overflow past pow2_size.
    int mirror_needed = 0;
@@ -934,7 +934,7 @@ index 33af67a..453cc95 100644
 @@ -388,6 +704,40 @@ void A2FastModel<Channels>::_ring_write(Layer& L, int num_frames)
      std::memcpy(hist + static_cast<size_t>(L.pow2_size) * Channels, hist,
                  static_cast<size_t>(mirror_needed) * Channels * sizeof(float));
-
+ 
 +  L.write_pos = new_wp;
 +  #elif NAM_A2_RING_MODE == 2
 +  float* const hist = L.history;
@@ -982,7 +982,7 @@ index 33af67a..453cc95 100644
    L.write_pos += num_frames;
    #endif
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// Per-layer forward pass. Reads current _layer_in, writes back into _layer_in
 -// after applying dilated conv + mixin + LeakyReLU + layer1x1 residual, and
@@ -1284,7 +1284,7 @@ index 33af67a..453cc95 100644
 +    default: break;
    }
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// Head: K=16 dilation-1 conv from Channels to 1, plus bias + scale.
 -// -----------------------------------------------------------------------------
@@ -1307,7 +1307,7 @@ index 33af67a..453cc95 100644
 +  const float* const hbase = &_head_history_ptr[static_cast<size_t>(base) * Channels];
 +  const float head_b = _head_b;
 +  const float head_scale = _head_scale;
-
+ 
    for (int f = 0; f < num_frames; f++)
    {
 -    float y = _head_b;
@@ -1326,7 +1326,7 @@ index 33af67a..453cc95 100644
 +    output[f] = y * head_scale;
    }
  }
-
+ 
 -// -----------------------------------------------------------------------------
 -// DSP::process override
 -// -----------------------------------------------------------------------------
@@ -1336,10 +1336,10 @@ index 33af67a..453cc95 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,54 +814,3708 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,54 +814,3806 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
-
+ 
 -  // Rechannel: layer_in[c, f] = _rechannel_w[c] * input[f] for c in Channels.
 -  // Also prepare float cond buffer (input copied to float for inner loops).
 +#if defined(NAM_SAMPLE_FLOAT)
@@ -1359,7 +1359,7 @@ index 33af67a..453cc95 100644
      for (int c = 0; c < Channels; c++)
        lin[c] = _rechannel_w[c] * x;
    }
-
+ 
 -  // Advance the head ring write position. Rewind if writing num_frames more
 -  // would overflow the contiguous range, preserving the K-1 lookback window.
    const int head_keep = kHeadKernelSize - 1;
@@ -1379,20 +1379,20 @@ index 33af67a..453cc95 100644
      _head_write_pos = head_keep;
    }
    const int head_wp = _head_write_pos;
-
+ 
 -  // Layer forward: layer 0 assigns into _head_history (IsFirst=true),
 -  // layers 1-22 accumulate (IsFirst=false). No separate _head_sum buffer needed.
    _layer_forward(0, cond, num_frames, /*is_first=*/true, /*is_last=*/false, head_wp);
    for (int li = 1; li < kNumLayers; li++)
      _layer_forward(li, cond, num_frames, /*is_first=*/false, /*is_last=*/li == kNumLayers - 1, head_wp);
-
+ 
 -  // Advance the write position past this buffer's worth of frames.
 -  #if NAM_A2_RING_MODE == 1
 -  _head_write_pos = (head_wp + num_frames) & _head_pow2_mask;
 -  #else
    _head_write_pos = head_wp + num_frames;
 -  #endif
-
+ 
 -  // Output.
 -  float* head_out = _head_out.data();
 -  _head_forward(head_out, num_frames);
@@ -1561,9 +1561,10 @@ index 33af67a..453cc95 100644
 +    dst[i] = shadd16_op(a[i], b[i]);
 +}
 +
-+NAM_A2_ITCM static void shadd16_flush_to_head(uint32_t* __restrict__ dst, const uint32_t* __restrict__ b0,
-+                                              const uint32_t* __restrict__ b1, const uint32_t* __restrict__ b2,
-+                                              int mode, int rshift, bool first, size_t words)
++NAM_A2_ITCM __attribute__((noclone))
++static void shadd16_flush_to_head(uint32_t* __restrict__ dst, const uint32_t* __restrict__ b0,
++                                  const uint32_t* __restrict__ b1, const uint32_t* __restrict__ b2,
++                                  int mode, int rshift, bool first, size_t words)
 +{
 +  if (rshift == 0)
 +  {
@@ -1834,36 +1835,72 @@ index 33af67a..453cc95 100644
 +  "smlad lr,  r3, r5, lr\n"                                    \
 +  NAM_SMLAD_TAP_4X2_P123
 +
-+// Bias-seeded 4x2 l1x1 body: seeds p=0 directly from r9 (lb0) and lr (lb1),
-+// eliminating 6 MOV instructions per quad (6,336 MOVs/block)!
++// 8-cycle/p Cortex-M7 SMLAD pipe (1.000 SMLAD/cyc): zero back-to-back loads,
++// zero DTCM bank conflicts, >=2 cycle load-to-use distance on every operand.
++// Entry: r2 = w[W], r3 = w[W+4], r4 = h[X].
++#define NAM_PIPE8_P(W_NEXT, X, X_NEXT)                                  \
++  "smlad r6,  r2, r4, r6\n"                                             \
++  "ldr   r5,  [r1, #(" X " + 16)]\n"                                    \
++  "smlad r10, r3, r4, r10\n"                                            \
++  "smlad r7,  r2, r5, r7\n"                                             \
++  "ldr   r4,  [r1, #(" X " + 32)]\n"                                    \
++  "smlad r11, r3, r5, r11\n"                                            \
++  "smlad r8,  r2, r4, r8\n"                                             \
++  "ldr   r5,  [r1, #(" X " + 48)]\n"                                    \
++  "smlad r12, r3, r4, r12\n"                                            \
++  "ldr   r4,  [r1, #(" X_NEXT ")]\n"                                    \
++  "smlad r9,  r2, r5, r9\n"                                             \
++  "ldr   r2,  [r0, #(" W_NEXT ")]\n"                                    \
++  "smlad lr,  r3, r5, lr\n"                                             \
++  "ldr   r3,  [r0, #(" W_NEXT " + 4)]\n"
++
++#define NAM_PIPE8_P3_HEAD                                               \
++  "smlad r6,  r2, r4, r6\n"                                             \
++  "ldr   r5,  [r1, #28]\n"                                              \
++  "smlad r10, r3, r4, r10\n"                                            \
++  "smlad r7,  r2, r5, r7\n"                                             \
++  "ldr   r4,  [r1, #44]\n"                                              \
++  "smlad r11, r3, r5, r11\n"                                            \
++  "smlad r8,  r2, r4, r8\n"                                             \
++  "ldr   r5,  [r1, #60]\n"                                              \
++  "smlad r12, r3, r4, r12\n"
++
++// Bias-seeded 4x2 l1x1 body using 8-cycle/p pipe8 (32 cycles for all 32 SMLADs).
 +#define NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE                   \
 +  "vmov  r0,  s0\n"                                            \
 +  "vmov  r1,  s1\n"                                            \
 +  "ldr   r2,  [r0, #0]\n"                                      \
-+  "vmov  r9,  s4\n"                                            \
 +  "ldr   r3,  [r0, #4]\n"                                      \
-+  "vmov  lr,  s5\n"                                            \
 +  "ldr   r4,  [r1, #0]\n"                                      \
-+  "ldr   r5,  [r1, #16]\n"                                     \
++  "vmov  r9,  s4\n"                                            \
++  "vmov  lr,  s5\n"                                            \
 +  NAM_L1X1_MAC_4X2
 +
 +#define NAM_L1X1_MAC_4X2 \
 +  "smlad r6,  r2, r4, r9\n"                                    \
++  "ldr   r5,  [r1, #16]\n"                                     \
 +  "smlad r10, r3, r4, lr\n"                                    \
-+  "ldr   r4,  [r1, #32]\n"                                     \
 +  "smlad r7,  r2, r5, r9\n"                                    \
++  "ldr   r4,  [r1, #32]\n"                                     \
 +  "smlad r11, r3, r5, lr\n"                                    \
-+  "ldr   r5,  [r1, #48]\n"                                     \
 +  "smlad r8,  r2, r4, r9\n"                                    \
++  "ldr   r5,  [r1, #48]\n"                                     \
 +  "smlad r12, r3, r4, lr\n"                                    \
 +  "ldr   r4,  [r1, #4]\n"                                      \
 +  "smlad r9,  r2, r5, r9\n"                                    \
 +  "ldr   r2,  [r0, #8]\n"                                      \
 +  "smlad lr,  r3, r5, lr\n"                                    \
-+  NAM_SMLAD_TAP_4X2_P123
++  "ldr   r3,  [r0, #12]\n"                                     \
++  NAM_PIPE8_P("16", "4", "8")                                  \
++  NAM_PIPE8_P("24", "8", "12")                                 \
++  NAM_PIPE8_P3_HEAD
 +
 +#define NAM_SMLAD_TAP_4X2_FINISH                               \
 +  "smlad r12, r3, r4, r12\n"                                   \
++  "smlad r9,  r2, r5, r9\n"                                    \
++  "smlad lr,  r3, r5, lr\n"
++
++#define NAM_PIPE8_FINISH                                       \
 +  "smlad r9,  r2, r5, r9\n"                                    \
 +  "smlad lr,  r3, r5, lr\n"
 +
@@ -1890,20 +1927,26 @@ index 33af67a..453cc95 100644
 +  "ldr   r4,  [r1, #0]\n"                                      \
 +  "ldr   r5,  [r1, #16]\n"
 +
-+// All 15 taps are contiguous. D1 steps by one frame, D13 by thirteen.
-+// r4 still holds the third frame until the last SMLAD for r12.
-+#define NAM_K15_TAPS(STRIDE)                                   \
-+  ".rept 14\n"                                                 \
-+  NAM_SMLAD_TAP_4X2_CORE                                       \
-+  "add r0, r0, #32\n"                                          \
-+  "smlad r12, r3, r4, r12\n"                                   \
-+  "add r1, r1, #" STRIDE "\n"                                  \
-+  "smlad r9, r2, r5, r9\n"                                     \
-+  "ldr r2, [r0]\n"                                             \
-+  "smlad lr, r3, r5, lr\n"                                     \
-+  "ldr r3, [r0, #4]\n ldr r4, [r1]\n ldr r5, [r1, #16]\n"      \
-+  ".endr\n"                                                    \
-+  NAM_SMLAD_TAP_4X2_CORE NAM_SMLAD_TAP_4X2_FINISH
++// All 15 taps are contiguous. D1 steps by 16 bytes, D13 by 208 bytes.
++// Uses 8-cycle/p pipe8 + 3-tap offset groups (4 rebases instead of 14).
++#define NAM_K15_PIPE8_NEXT_TAP(STRIDE, W)                               \
++  "adds  r1,  #" STRIDE "\n"                                            \
++  "smlad r9,  r2, r5, r9\n"                                             \
++  "ldr   r4,  [r1]\n"                                                   \
++  "smlad lr,  r3, r5, lr\n"                                             \
++  "ldr   r2,  [r0, #(" W ")]\n"                                         \
++  "ldr   r3,  [r0, #(" W " + 4)]\n"
++
++#define NAM_K15_TAPS(STRIDE)                                            \
++  ".rept 4\n"                                                           \
++  NAM_K6_PIPE8_TAP("0")  NAM_K15_PIPE8_NEXT_TAP(STRIDE, "32")           \
++  NAM_K6_PIPE8_TAP("32") NAM_K15_PIPE8_NEXT_TAP(STRIDE, "64")           \
++  NAM_K6_PIPE8_TAP("64") "adds r0, #96\n" NAM_K15_PIPE8_NEXT_TAP(STRIDE, "0") \
++  ".endr\n"                                                             \
++  NAM_K6_PIPE8_TAP("0")  NAM_K15_PIPE8_NEXT_TAP(STRIDE, "32")           \
++  NAM_K6_PIPE8_TAP("32") NAM_K15_PIPE8_NEXT_TAP(STRIDE, "64")           \
++  NAM_K6_PIPE8_TAP("64")                                                \
++  NAM_PIPE8_FINISH
 +
 +// Zero-stall SMLAWB/SMLAWT quad init using 16-bit packed xq loads (r0 = xq_ptr).
 +// Uses lr temporarily for cb1 until the final `smlawt lr, r5, r4, lr`.
@@ -2046,6 +2089,56 @@ index 33af67a..453cc95 100644
 +#define NAM_K6_OFFSET_QUAD(LOAD, STORE) NAM_K6_LDR_QUAD(LOAD, STORE, NAM_K6_EARLY)
 +#define NAM_K6_SPREAD_QUAD(LOAD, STORE) NAM_K6_LDR_QUAD(LOAD, STORE, NAM_K6_SPREAD)
 +
++// 8-cycle/p pipe8 K6 schedule: pairs d5/d6/d1 VMOVs in init, eliminates back-to-back
++// loads inside every tap (32 cyc/tap inner + 2 cyc tap transition = 34 cyc/tap).
++#define NAM_K6_PIPE8_INIT(LOAD, STORE)                                  \
++  LOAD                                                                  \
++  "vmov   r9, lr, d5\n"                                                 \
++  "ldr    r2, [r0]\n"                                                   \
++  "vmov   r3, r5, d6\n"                                                 \
++  "ldr    r4, [r0, #4]\n"                                               \
++  "adds   r0, #8\n"                                                     \
++  STORE                                                                 \
++  "vmov   r0, r1, d1\n"                                                 \
++  "smlawb r6,  r3, r2, r9\n"                                            \
++  "vmov   r8,  s1\n"                                                    \
++  "smlawb r10, r5, r2, lr\n"                                            \
++  "add    r1,  r8\n"                                                    \
++  "smlawt r7,  r3, r2, r9\n"                                            \
++  "smlawt r11, r5, r2, lr\n"                                            \
++  "ldr    r2,  [r0]\n"                                                  \
++  "smlawb r8,  r3, r4, r9\n"                                            \
++  "smlawb r12, r5, r4, lr\n"                                            \
++  "smlawt r9,  r3, r4, r9\n"                                            \
++  "ldr    r3,  [r0, #4]\n"                                              \
++  "smlawt lr,  r5, r4, lr\n"                                            \
++  "ldr    r4,  [r1]\n"
++
++#define NAM_K6_PIPE8_TAP(W)                                             \
++  NAM_PIPE8_P(W " + 8",  "0",  "4")                                     \
++  NAM_PIPE8_P(W " + 16", "4",  "8")                                     \
++  NAM_PIPE8_P(W " + 24", "8",  "12")                                    \
++  NAM_PIPE8_P3_HEAD
++
++#define NAM_K6_PIPE8_NEXT_TAP(DELTA, W)                                 \
++  "vmov  r4,  " DELTA "\n"                                              \
++  "smlad r9,  r2, r5, r9\n"                                             \
++  "ldr   r2,  [r0, #(" W ")]\n"                                         \
++  "add   r1,  r4\n"                                                     \
++  "smlad lr,  r3, r5, lr\n"                                             \
++  "ldr   r4,  [r1]\n"                                                   \
++  "ldr   r3,  [r0, #(" W " + 4)]\n"
++
++#define NAM_K6_PIPE8_QUAD(LOAD, STORE)                                  \
++  NAM_K6_PIPE8_INIT(LOAD, STORE)                                        \
++  NAM_K6_PIPE8_TAP("0")  NAM_K6_PIPE8_NEXT_TAP("s4", "32")              \
++  NAM_K6_PIPE8_TAP("32") NAM_K6_PIPE8_NEXT_TAP("s5", "64")              \
++  NAM_K6_PIPE8_TAP("64") "adds r0, #96\n" NAM_K6_PIPE8_NEXT_TAP("s6", "0") \
++  NAM_K6_PIPE8_TAP("0")  NAM_K6_PIPE8_NEXT_TAP("s7", "32")              \
++  NAM_K6_PIPE8_TAP("32") NAM_K6_PIPE8_NEXT_TAP("s8", "64")              \
++  NAM_K6_PIPE8_TAP("64")                                                \
++  NAM_PIPE8_FINISH
++
 +// K6 weights are 24 adjacent pairs of packed words per output pair.
 +// Keep r0 fixed for the entire quad. Each LDRD addresses both outputs
 +// directly, so no weight-pointer updates are needed at tap boundaries.
@@ -2113,6 +2206,8 @@ index 33af67a..453cc95 100644
 +#define NAM_K6_QUAD NAM_K6_SPREAD_QUAD
 +#elif NAM_A2_K6_SCHEDULE == 3
 +#define NAM_K6_QUAD NAM_K6_PAIRED_QUAD
++#elif NAM_A2_K6_SCHEDULE == 4
++#define NAM_K6_QUAD NAM_K6_PIPE8_QUAD
 +#else
 +#error "Unsupported K6 schedule"
 +#endif
@@ -2228,6 +2323,7 @@ index 33af67a..453cc95 100644
 +
 +// Zero-shift epilogue for odd layers in an SHADD16 group (kHeadShadd):
 +// writes z_q to _z_q_ptr and halves-adds into _hbuf[0..1] via SHADD16 (zero asr/2nd pkhbt!).
++// Uses dead accumulators (r6/r7) for shadd16 results and alternates r5/r2 loads to avoid WAR stalls.
 +#define NAM_CONV_EPILOGUE_4X2_C12_HSHADD(SHADD_SREG, END_SREG)      \
 +  "vmov   r0,  s0\n"                                                \
 +  "vmov   r3,  s9\n"                                                \
@@ -2242,35 +2338,35 @@ index 33af67a..453cc95 100644
 +  "pkhbt  r4,  r6,  r10, lsl #16\n"                                 \
 +  "ssat   r7,  #16, r7,  asr #12\n"                                 \
 +  "str    r4,  [r3, #0]\n"                                          \
-+  "shadd16 r4, r5,  r4\n"                                           \
-+  "ldr    r5,  [r1, #16]\n"                                         \
++  "shadd16 r6, r5,  r4\n"                                           \
++  "ldr    r2,  [r1, #16]\n"                                         \
 +  "ssat   r11, #16, r11, asr #12\n"                                 \
-+  "str    r4,  [r1, #0]\n"                                          \
++  "str    r6,  [r1, #0]\n"                                          \
 +  "cmp    r8,  #0\n  it lt\n  smmulrlt r8,  r8,  r0\n"              \
 +  "pkhbt  r4,  r7,  r11, lsl #16\n"                                 \
 +  "cmp    r12, #0\n  it lt\n  smmulrlt r12, r12, r0\n"              \
 +  "str    r4,  [r3, #16]\n"                                         \
-+  "shadd16 r4, r5,  r4\n"                                           \
++  "shadd16 r7, r2,  r4\n"                                           \
 +  "ldr    r5,  [r1, #32]\n"                                         \
 +  "ssat   r8,  #16, r8,  asr #12\n"                                 \
-+  "str    r4,  [r1, #16]\n"                                         \
++  "str    r7,  [r1, #16]\n"                                         \
 +  "cmp    r9,  #0\n  it lt\n  smmulrlt r9,  r9,  r0\n"              \
 +  "ssat   r12, #16, r12, asr #12\n"                                 \
 +  "cmp    lr,  #0\n  it lt\n  smmulrlt lr,  lr,  r0\n"              \
 +  "pkhbt  r4,  r8,  r12, lsl #16\n"                                 \
 +  "ssat   r9,  #16, r9,  asr #12\n"                                 \
 +  "str    r4,  [r3, #32]\n"                                         \
-+  "shadd16 r4, r5,  r4\n"                                           \
-+  "ldr    r5,  [r1, #48]\n"                                         \
++  "shadd16 r6, r5,  r4\n"                                           \
++  "ldr    r2,  [r1, #48]\n"                                         \
 +  "ssat   lr,  #16, lr,  asr #12\n"                                 \
-+  "str    r4,  [r1, #32]\n"                                         \
++  "str    r6,  [r1, #32]\n"                                         \
 +  "pkhbt  r4,  r9,  lr,  lsl #16\n"                                 \
 +  "str    r4,  [r3, #48]\n"                                         \
-+  "shadd16 r4, r5,  r4\n"                                           \
++  "shadd16 r7, r2,  r4\n"                                           \
 +  "add    r3,  r3,  #64\n"                                          \
 +  "vmov   s9,  r3\n"                                                \
 +  "vmov   r2,  s1\n"                                                \
-+  "str    r4,  [r1, #48]\n"                                         \
++  "str    r7,  [r1, #48]\n"                                         \
 +  "add    r1,  r1,  #64\n"                                          \
 +  "vmov   " SHADD_SREG ", r1\n"                                     \
 +  "add    r2,  r2,  #64\n"                                          \
@@ -2402,10 +2498,10 @@ index 33af67a..453cc95 100644
 +#else
 +constexpr auto k6_compare_offset = conv_layer_k6_c12_hnone;
 +#endif
-+#if NAM_A2_K6_SCHEDULE != 2
-+NAM_K6_DEFINE_HNONE(k6_compare_spread, NAM_K6_SPREAD_QUAD)
++#if NAM_A2_K6_SCHEDULE != 4
++NAM_K6_DEFINE_HNONE(k6_compare_pipe8, NAM_K6_PIPE8_QUAD)
 +#else
-+constexpr auto k6_compare_spread = conv_layer_k6_c12_hnone;
++constexpr auto k6_compare_pipe8 = conv_layer_k6_c12_hnone;
 +#endif
 +#if NAM_A2_K6_SCHEDULE != 3
 +NAM_K6_DEFINE_HNONE(k6_compare_paired, NAM_K6_PAIRED_QUAD)
@@ -2417,13 +2513,14 @@ index 33af67a..453cc95 100644
 +#undef NAM_K6_HNONE
 +
 +// Merged 4-op K=6 4x2 kernel for odd layers in an SHADD16 group (kHeadShadd, all rs==12).
-+// Computes NAM_K6_LOAD_REL_TAPS once per layer and combines into _hbuf via zero-shift SHADD16!
++// Keeps xq_ptr in s16 (vpush {d8}) so the inner quad loop has zero stack traffic.
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void conv_layer_k6_c12_hshadd(const ConvLayerArgs* args)
 +{
 +  asm volatile(
-+    "push {r4-r11, lr}\n"
-+    "sub  sp, sp, #32\n"
++    "push  {r4-r11, lr}\n"
++    "vpush {d8}\n"
++    "sub   sp, sp, #24\n"
 +
 +    "movw r2, #0x5C29\n"
 +    "movt r2, #0x028F\n"
@@ -2432,37 +2529,38 @@ index 33af67a..453cc95 100644
 +    NAM_K6_LOAD_REL_TAPS
 +    "ldr  r2, [r0, #28]\n vmov s15, r2\n"       // end_off_bytes = num_quads * 64
 +
-+    "ldr  r2, [r0, #8]\n  str r2, [sp, #4]\n"   // xq_base
-+    "ldr  r2, [r0, #12]\n str r2, [sp, #8]\n"   // z_q_base
-+    "ldr  r2, [r0, #16]\n str r2, [sp, #12]\n"  // shadd_base
-+    "ldr  r2, [r0, #20]\n str r2, [sp, #16]\n"  // cb_ptr
-+    "ldr  r2, [r0, #24]\n str r2, [sp, #20]\n"  // mw_ptr
-+    "movs r2, #4\n        str r2, [sp, #24]\n"  // op_rem
++    "ldr  r2, [r0, #8]\n  vmov s17, r2\n"       // xq_base
++    "ldr  r2, [r0, #12]\n str r2, [sp, #0]\n"   // z_q_base
++    "ldr  r2, [r0, #16]\n str r2, [sp, #4]\n"   // shadd_base
++    "ldr  r2, [r0, #20]\n str r2, [sp, #8]\n"   // cb_ptr
++    "ldr  r2, [r0, #24]\n str r2, [sp, #12]\n"  // mw_ptr
++    "movs r2, #4\n        str r2, [sp, #16]\n"  // op_rem
 +
 +    "2:\n"
 +    "movs r2, #0\n        vmov s1, r2\n"
-+    "ldr  r2, [sp, #4]\n  str  r2, [sp, #0]\n"  // xq_ptr = xq_base
-+    "ldr  r2, [sp, #8]\n  vmov s9,  r2\n  add r2, r2, #4\n  str r2, [sp, #8]\n"
-+    "ldr  r2, [sp, #12]\n vmov s14, r2\n  add r2, r2, #4\n  str r2, [sp, #12]\n"
-+    "ldr  r3, [sp, #16]\n"
++    "vmov s16, s17\n"                            // xq_ptr = xq_base
++    "ldr  r2, [sp, #0]\n  vmov s9,  r2\n  add r2, r2, #4\n  str r2, [sp, #0]\n"
++    "ldr  r2, [sp, #4]\n  vmov s14, r2\n  add r2, r2, #4\n  str r2, [sp, #4]\n"
++    "ldr  r3, [sp, #8]\n"
 +    "ldr  r2, [r3, #0]\n  vmov s10, r2\n"
 +    "ldr  r2, [r3, #4]\n  vmov s11, r2\n"
-+    "add  r3, r3, #8\n    str  r3, [sp, #16]\n"
-+    "ldr  r3, [sp, #20]\n"
++    "add  r3, r3, #8\n    str  r3, [sp, #8]\n"
++    "ldr  r3, [sp, #12]\n"
 +    "ldr  r2, [r3, #0]\n  vmov s12, r2\n"
 +    "ldr  r2, [r3, #4]\n  vmov s13, r2\n"
-+    "add  r3, r3, #8\n    str  r3, [sp, #20]\n"
++    "add  r3, r3, #8\n    str  r3, [sp, #12]\n"
 +
 +    "1:\n"
-+    NAM_K6_QUAD("ldr r0, [sp, #0]\n", "str r0, [sp, #0]\n")
++    NAM_K6_QUAD("vmov r0, s16\n", "vmov s16, r0\n")
 +
 +    NAM_CONV_EPILOGUE_4X2_C12_HSHADD("s14", "s15")
 +
 +    "vmov r2, s2\n  add r2, r2, #192\n  vmov s2, r2\n"
-+    "ldr  r3, [sp, #24]\n  subs r3, r3, #1\n  str r3, [sp, #24]\n"
++    "ldr  r3, [sp, #16]\n  subs r3, r3, #1\n  str r3, [sp, #16]\n"
 +    "bne.w 2b\n"
 +
-+    "add  sp, sp, #32\n"
++    "add  sp, sp, #24\n"
++    "vpop {d8}\n"
 +    "pop  {r4-r11, pc}\n"
 +  );
 +}
@@ -2838,20 +2936,20 @@ index 33af67a..453cc95 100644
 +  );
 +}
 +
-+// K15 uses flags to select its epilogue: 0 = add, 1 = variable
++// K15 uses flags to select its epilogue once per call: 0 = add, 1 = variable
 +// shifts, 2 = store z only, 3 = halving add. s4 holds the tap stride.
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void conv_op_k15(const ConvOpArgs* args)
 +{
 +  asm volatile(
 +    "push {r4-r11, lr}\n"
++    "sub  sp, sp, #8\n"
 +    "movw r2, #0x5C29\n movt r2, #0x028F\n vmov s0, r2\n"
 +    "movs r2, #0\n vmov s1, r2\n"
 +    "ldr r2, [r0]\n vmov s2, r2\n"
 +    "ldr r1, [r0, #4]\n"
 +    "ldr r2, [r1]\n ldr r3, [r1, #4]\n"
 +    "vmov s3, r2\n sub r3, r3, r2\n vmov s4, r3\n"
-+    "ldr r2, [r0, #52]\n vmov s5, r2\n"
 +    "ldr r2, [r0, #8]\n vmov s6, r2\n"
 +    "ldr r2, [r0, #16]\n vmov s7, r2\n"
 +    "ldr r2, [r0, #48]\n lsls r2, r2, #6\n vmov s8, r2\n"
@@ -2859,25 +2957,30 @@ index 33af67a..453cc95 100644
 +    "vldr s10, [r0, #20]\n vldr s11, [r0, #24]\n"
 +    "vldr s12, [r0, #28]\n vldr s13, [r0, #32]\n"
 +    "vldr s14, [r0, #36]\n vldr s15, [r0, #40]\n"
-+    "ldr r2, [r0, #44]\n push {r2}\n"
++    "ldr r2, [r0, #44]\n str r2, [sp, #0]\n"
++    "ldr r2, [r0, #52]\n"
++    "adr r3, 10f\n"
++    "ldr r3, [r3, r2, lsl #2]\n"
++    "str r3, [sp, #4]\n"
++    "b   1f\n"
++    ".balign 4\n"
++    "10:\n"
++    ".word 9f + 1, 6f + 1, 4f + 1, 5f + 1\n"
 +    "1:\n"
-+    NAM_CONV_QUAD_INIT_SMLAW("vmov r0, s6\n", "vmov s6, r0\n")
-+    "vmov r0, s2\n vmov r1, s3\n vmov r4, s1\n vmov r5, s4\n"
-+    "add r1, r1, r4\n cmp r5, #16\n"
-+    NAM_SMLAD_TAP_4X2_PRELOAD
-+    "bne.w 2f\n"
++    NAM_K6_PIPE8_INIT("vmov r0, s6\n", "vmov s6, r0\n")
++    "vmov r5, s4\n cmp r5, #16\n bne.w 2f\n"
 +    NAM_K15_TAPS("16")
-+    "b.w 3f\n"
++    "ldr pc, [sp, #4]\n"
 +    "2:\n"
 +    NAM_K15_TAPS("208")
-+    "3:\n"
-+    "vmov r0, s5\n cmp r0, #2\n bne.w 4f\n"
++    "ldr pc, [sp, #4]\n"
++    "4:\n"
 +    NAM_CONV_EPILOGUE_4X2_C12_HNONE("s8")
 +    "b.w 7f\n"
-+    "4:\n cmp r0, #3\n bne.w 5f\n"
++    "5:\n"
 +    NAM_CONV_EPILOGUE_4X2_C12_HSHADD("s7", "s8")
 +    "b.w 7f\n"
-+    "5:\n cmp r0, #1\n beq.w 6f\n"
++    "9:\n"
 +    NAM_CONV_EPILOGUE_4X2_C12("s7", "s8", "ldr r2, [sp]\n", "0")
 +    "b.w 7f\n"
 +    "6:\n"
@@ -2887,7 +2990,7 @@ index 33af67a..453cc95 100644
 +    "add r1, r1, #64\n vmov s7, r1\n"
 +    "vmov r2, s1\n add r2, r2, #64\n vmov s1, r2\n"
 +    "vmov r3, s8\n cmp r2, r3\n bne.w 1b\n"
-+    "7:\n add sp, sp, #4\n pop {r4-r11, pc}\n"
++    "7:\n add sp, sp, #8\n pop {r4-r11, pc}\n"
 +  );
 +}
 +
@@ -2908,10 +3011,10 @@ index 33af67a..453cc95 100644
 +  "adds r3, #8\n vmov s9, r3\n"
 +
 +#define NAM_L1X1_48_QUAD \
-+  "ldr r2, [r0]\n vmov r9, lr, d2\n" \
-+  "ldr r4, [r1]\n ldr r3, [r0, #4]\n ldr r5, [r1, #16]\n" \
++  "ldr r2, [r0]\n ldr r3, [r0, #4]\n" \
++  "ldr r4, [r1]\n vmov r9, lr, d2\n" \
 +  NAM_L1X1_MAC_4X2 \
-+  NAM_SMLAD_TAP_4X2_FINISH \
++  NAM_PIPE8_FINISH \
 +  "vmov r2, r3, d1\n"
 +
 +#define NAM_L1X1_48_END \
@@ -3038,21 +3141,8 @@ index 33af67a..453cc95 100644
 +
 +    "1:\n"
 +    "ldr   r4,  [r1, #0]\n"
-+    "ldr   r5,  [r1, #16]\n"
-+    "smlad r6,  r2, r4, r9\n"
-+    "smlad r10, r3, r4, lr\n"
-+    "ldr   r4,  [r1, #32]\n"
-+    "smlad r7,  r2, r5, r9\n"
-+    "smlad r11, r3, r5, lr\n"
-+    "ldr   r5,  [r1, #48]\n"
-+    "smlad r8,  r2, r4, r9\n"
-+    "smlad r12, r3, r4, lr\n"
-+    "ldr   r4,  [r1, #4]\n"
-+    "smlad r9,  r2, r5, r9\n"
-+    "ldr   r2,  [r0, #8]\n"
-+    "smlad lr,  r3, r5, lr\n"
-+    NAM_SMLAD_TAP_4X2_P123
-+    NAM_SMLAD_TAP_4X2_FINISH
++    NAM_L1X1_MAC_4X2
++    NAM_PIPE8_FINISH
 +    "add   r1,  r1,  #64\n"
 +    "vmov  s1,  r1\n"
 +
@@ -3121,7 +3211,7 @@ index 33af67a..453cc95 100644
 +
 +    "1:\n"
 +    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
-+    NAM_SMLAD_TAP_4X2_FINISH
++    NAM_PIPE8_FINISH
 +    "add  r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r1, s2\n"
@@ -3180,7 +3270,7 @@ index 33af67a..453cc95 100644
 +
 +    "1:\n"
 +    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
-+    NAM_SMLAD_TAP_4X2_FINISH
++    NAM_PIPE8_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r0, s6\n  vmov r2, s7\n"
@@ -3236,7 +3326,7 @@ index 33af67a..453cc95 100644
 +
 +    "1:\n"
 +    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
-+    NAM_SMLAD_TAP_4X2_FINISH
++    NAM_PIPE8_FINISH
 +    "add  r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r1, s2\n"
@@ -3296,7 +3386,7 @@ index 33af67a..453cc95 100644
 +
 +    "1:\n"
 +    NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
-+    NAM_SMLAD_TAP_4X2_FINISH
++    NAM_PIPE8_FINISH
 +    "add r1, r1, #64\n  vmov s1, r1\n"
 +
 +    "vmov r0, s6\n  vmov r2, s7\n"
@@ -3428,11 +3518,15 @@ index 33af67a..453cc95 100644
 +#undef NAM_SMLAD_TAP_4X2_PRELOAD
 +#undef NAM_SMLAD_TAP_4X2_P123
 +#undef NAM_SMLAD_TAP_4X2_CORE
++#undef NAM_PIPE8_P
++#undef NAM_PIPE8_P3_HEAD
 +#undef NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
 +#undef NAM_L1X1_MAC_4X2
 +#undef NAM_SMLAD_TAP_4X2_FINISH
++#undef NAM_PIPE8_FINISH
 +#undef NAM_K6_LOAD_REL_TAPS
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K6
++#undef NAM_K15_PIPE8_NEXT_TAP
 +#undef NAM_K15_TAPS
 +#undef NAM_CONV_QUAD_INIT_SMLAW
 +#undef NAM_K6_OFFSET_INIT
@@ -3445,6 +3539,10 @@ index 33af67a..453cc95 100644
 +#undef NAM_K6_LDR_QUAD
 +#undef NAM_K6_OFFSET_QUAD
 +#undef NAM_K6_SPREAD_QUAD
++#undef NAM_K6_PIPE8_INIT
++#undef NAM_K6_PIPE8_TAP
++#undef NAM_K6_PIPE8_NEXT_TAP
++#undef NAM_K6_PIPE8_QUAD
 +#undef NAM_K6_SINGLE_INIT
 +#undef NAM_K6_SINGLE_QUAD
 +#undef NAM_K6_PAIR
@@ -4879,8 +4977,8 @@ index 33af67a..453cc95 100644
 +  if (GetMaxBufferSize() != 48) return;
 +  alignas(8) uint32_t scratch[48 * kWordsPerFrame], reference[48 * kWordsPerFrame];
 +  using Kernel = void (*)(const ConvLayerArgs*);
-+  constexpr Kernel kernels[] = {k6_compare_base, k6_compare_offset, k6_compare_spread, k6_compare_paired};
-+  constexpr const char* names[] = {"LDR", "offset", "spread", "LDRD"};
++  constexpr Kernel kernels[] = {k6_compare_base, k6_compare_offset, k6_compare_pipe8, k6_compare_paired};
++  constexpr const char* names[] = {"LDR", "offset", "spread", "LDRD", "pipe8"};
 +  constexpr unsigned count = std::size(kernels);
 +  uint32_t cycles[2][count] = {};
 +  bool match = true;
@@ -4918,7 +5016,7 @@ index 33af67a..453cc95 100644
 +    }
 +  }
 +  std::snprintf(out_buf, out_cap,
-+                "K6 cyc LDR/offset/spread/LDRD d=%lu/%lu/%lu/%lu h=%lu/%lu/%lu/%lu live=%s match=%s",
++                "K6 cyc LDR/offset/pipe8/LDRD d=%lu/%lu/%lu/%lu h=%lu/%lu/%lu/%lu live=%s match=%s",
 +                (unsigned long)cycles[0][0], (unsigned long)cycles[0][1],
 +                (unsigned long)cycles[0][2], (unsigned long)cycles[0][3],
 +                (unsigned long)cycles[1][0], (unsigned long)cycles[1][1],
@@ -5068,11 +5166,11 @@ index 33af67a..453cc95 100644
 +#endif
 +
 +#endif // NAM_ENABLE_A2_INT16 && !defined(NAM_A2_NANO_ONLY)
-
+ 
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
-@@ -814,11 +4526,7 @@ struct A2FastConfig : public ModelConfig
-
+@@ -814,11 +4624,7 @@ struct A2FastConfig : public ModelConfig
+ 
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
 -    if (channels == 3)
@@ -5083,8 +5181,8 @@ index 33af67a..453cc95 100644
 +    return create_a2_fast_dsp(channels, weights.data(), weights.size(), sampleRate);
    }
  };
-
-@@ -873,23 +4581,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+ 
+@@ -873,23 +4679,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -5092,106 +5190,106 @@ index 33af67a..453cc95 100644
    auto layers_it = config.find("layers");
    if (layers_it == config.end() || !layers_it->is_array() || layers_it->size() != 1)
      return false;
-
+ 
 -  // No post-stack head
    auto head_it = config.find("head");
    if (head_it != config.end() && !head_it->is_null())
      return false;
-
+ 
 -  // head_scale is loaded from the trailing weight, but require the field to
 -  // stay schema-compatible with the generic WaveNet parser.
    auto hs_it = config.find("head_scale");
    if (hs_it == config.end() || !hs_it->is_number())
      return false;
-
+ 
 -  // in_channels defaults to 1, must be 1
    if (config.value("in_channels", 1) != 1)
      return false;
-
-@@ -907,7 +4610,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+ 
+@@ -907,7 +4708,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
-
+ 
 -  // kernel_sizes must match kKernelSizes exactly
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +4619,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +4717,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // dilations must match kDilations exactly
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +4628,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +4726,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // activation: all LeakyReLU(0.01)
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +4639,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +4737,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // gating_mode: all "none" (or field absent)
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +4646,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +4744,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // secondary_activation: all null (or field absent)
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +4653,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +4751,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // head1x1 inactive
    auto h1x1_it = la.find("head1x1");
    if (h1x1_it != la.end() && h1x1_it->is_object() && h1x1_it->value("active", false))
      return false;
-
+ 
 -  // layer1x1 active with groups=1
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +4665,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +4763,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
-
+ 
 -  // Layer-array head rechannel: k=16, out_channels=1, bias=true
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +4675,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +4773,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
-
+ 
 -  // No FiLM anywhere
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +4682,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +4780,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
-
+ 
 -  // No grouped convolutions
    if (la.value("groups_input", 1) != 1)
      return false;
    if (la.value("groups_input_mixin", 1) != 1)
      return false;
-
+ 
 -  // Not slimmable
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +4702,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +4800,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
@@ -5211,7 +5309,7 @@ index 33af67a..453cc95 100644
 +  out->channels = channels;
    return out;
  }
-
+ 
 +std::unique_ptr<DSP> create_a2_fast_dsp(int channels, const float* weights, size_t weight_count, double sampleRate)
 +{
 +  if (channels == 3)
@@ -5268,7 +5366,7 @@ index 7bc1b0b..f5c11be 100644
 @@ -52,6 +52,16 @@ bool is_a2_shape(const nlohmann::json& config, int* channels);
  /// \pre is_a2_shape(config, ...) returned true.
  std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate);
-
+ 
 +/// \brief Build a ModelConfig that instantiates the A2 fast path for a known
 +/// A2 channel count.
 +/// \param channels Must be 3 (A2 nano) or 8 (A2 standard).
@@ -5287,35 +5385,35 @@ index e3fc8cc..a4a2fa7 100644
 --- a/NAM/wavenet/model.cpp
 +++ b/NAM/wavenet/model.cpp
 @@ -9,7 +9,9 @@
-
+ 
  #include "../get_dsp.h"
  #include "../registry.h"
 +#ifdef HOST_BUILD
  #include "slimmable.h"
 +#endif
  #include "model.h"
-
+ 
  #if defined(NAM_ENABLE_A2_FAST)
 @@ -831,6 +833,7 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
    }
  }
-
+ 
 +#ifdef HOST_BUILD
  // Config parser - extracts all configuration from JSON without constructing the DSP
  nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json& config,
                                                              const double expectedSampleRate)
 @@ -1189,6 +1192,7 @@ nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json
-
+ 
    return wc;
  }
 +#endif // HOST_BUILD (parse_config_json)
-
+ 
  // WaveNetConfig::create()
  std::unique_ptr<nam::DSP> nam::wavenet::WaveNetConfig::create(std::vector<float> weights, double sampleRate)
 @@ -1198,6 +1202,7 @@ std::unique_ptr<nam::DSP> nam::wavenet::WaveNetConfig::create(std::vector<float>
                                                   sampleRate);
  }
-
+ 
 +#ifdef HOST_BUILD
  namespace
  {
@@ -5325,7 +5423,7 @@ index e3fc8cc..a4a2fa7 100644
    return wc;
  }
 +#endif // HOST_BUILD
-
+ 
 +#ifdef HOST_BUILD
  // Register the config parser
  namespace

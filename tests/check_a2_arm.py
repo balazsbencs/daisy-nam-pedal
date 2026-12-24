@@ -142,7 +142,7 @@ def check_k6_paths(cpu):
         "conv_op_k6_last_c12": 2, "conv_op_k6_last_var": 2,
         "conv_layer_k6_c12_hnone": 2, "conv_layer_k6_c12_hshadd": 3,
     }
-    for variant in ("base", "offset", "spread", "paired", "hnone"):
+    for variant in ("base", "offset", "spread", "paired", "pipe8", "hnone"):
         name = "k6_compare_" + variant
         if any(name + "E" in symbol for symbol in cpu.functions):
             kernels[name] = 2
