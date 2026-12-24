@@ -107,7 +107,7 @@ index c9e7941..c446404 100644
 +#endif
  }; // namespace nam
 diff --git a/NAM/wavenet/a2_fast.cpp b/NAM/wavenet/a2_fast.cpp
-index 33af67a..58ba5f4 100644
+index 33af67a..453cc95 100644
 --- a/NAM/wavenet/a2_fast.cpp
 +++ b/NAM/wavenet/a2_fast.cpp
 @@ -2,10 +2,34 @@
@@ -1336,7 +1336,7 @@ index 33af67a..58ba5f4 100644
  {
    if (num_frames > GetMaxBufferSize())
      SetMaxBufferSize(num_frames);
-@@ -756,54 +814,3695 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
+@@ -756,54 +814,3708 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
    const NAM_SAMPLE* in0 = input[0];
    NAM_SAMPLE* out0 = output[0];
 
@@ -1749,7 +1749,7 @@ index 33af67a..58ba5f4 100644
 +static_assert(offsetof(L1x1OpArgs, num_quads) == 36, "L1x1OpArgs layout mismatch");
 +#endif
 +
-+// Arguments for merged 4-op layer1x1 + QADD16 residual kernel (all 4 ops x num_quads in 1 call).
++// Arguments for merged layer1x1 kernels (all four output pairs in one call).
 +struct L1x1LayerArgs
 +{
 +  const uint32_t* w;            // +0   L.l1x1_w.data() (32 words = 128 bytes)
@@ -1845,6 +1845,9 @@ index 33af67a..58ba5f4 100644
 +  "vmov  lr,  s5\n"                                            \
 +  "ldr   r4,  [r1, #0]\n"                                      \
 +  "ldr   r5,  [r1, #16]\n"                                     \
++  NAM_L1X1_MAC_4X2
++
++#define NAM_L1X1_MAC_4X2 \
 +  "smlad r6,  r2, r4, r9\n"                                    \
 +  "smlad r10, r3, r4, lr\n"                                    \
 +  "ldr   r4,  [r1, #32]\n"                                     \
@@ -2888,73 +2891,105 @@ index 33af67a..58ba5f4 100644
 +  );
 +}
 +
-+// The common 48-frame layer uses 12 quads per output pair. r0 stays on
-+// the weights and r1 walks z in 64-byte steps (short Thumb LDR encodings).
-+// Only the residual addresses use the larger fixed offsets.
++// 48 frames, four output pairs. Keep the two residual bases in d1 and
++// the two bias seeds in d2. Each VMOV restores both registers together.
++// r0 stays on this pair's weights, r1 walks the 12 four-frame z tiles.
++#define NAM_L1X1_48_BEGIN \
++  "push {r4-r11, lr}\n" \
++  "ldr r1, [r0, #4]\n  vmov s0, r1\n" \
++  "vldr d1, [r0, #8]\n" \
++  "ldr r3, [r0, #16]\n vmov s9, r3\n" \
++  "ldr r0, [r0]\n" \
++  "add r2, r0, #128\n  vmov s10, r2\n" \
++  "2:\n" \
++  "vmov r1, s0\n" \
++  "vmov r3, s9\n" \
++  "vldr d2, [r3]\n" \
++  "adds r3, #8\n vmov s9, r3\n"
++
++#define NAM_L1X1_48_QUAD \
++  "ldr r2, [r0]\n vmov r9, lr, d2\n" \
++  "ldr r4, [r1]\n ldr r3, [r0, #4]\n ldr r5, [r1, #16]\n" \
++  NAM_L1X1_MAC_4X2 \
++  NAM_SMLAD_TAP_4X2_FINISH \
++  "vmov r2, r3, d1\n"
++
++#define NAM_L1X1_48_END \
++  "adds r2, #4\n adds r3, #4\n vmov d1, r2, r3\n" \
++  "vmov r3, s10\n adds r0, #32\n" \
++  "cmp r0, r3\n bne.w 2b\n" \
++  "pop {r4-r11, pc}\n"
++
++// Alternate residual loads between r4 and r5. Use the dead accumulators
++// for packed results so loads and stores can overlap independent arithmetic.
 +__attribute__((section(".itcmram_text"), noinline, naked))
 +void l1x1_layer_qadd16_c13_48(const L1x1LayerArgs* args)
 +{
 +  asm volatile(
-+    "push {r4-r11, lr}\n"
-+    "ldr r1, [r0, #4]\n  vmov s0, r1\n"
-+    "ldr r2, [r0, #8]\n  vmov s2, r2\n"
-+    "ldr r3, [r0, #12]\n vmov s3, r3\n"
-+    "ldr r3, [r0, #16]\n vmov s9, r3\n"
-+    "ldr r0, [r0]\n"
-+    "add r2, r0, #128\n  vmov s10, r2\n"
-+    "2:\n"
-+    "vmov r1, s0\n"
-+    "vmov r3, s9\n"
-+    "vldr s4, [r3]\n vldr s5, [r3, #4]\n"
-+    "add r3, r3, #8\n vmov s9, r3\n"
-+
++    NAM_L1X1_48_BEGIN
 +    ".irp off,0,64,128,192,256,320,384,448,512,576,640,704\n"
-+    "ldr r2, [r0]\n vmov r9, s4\n"
-+    "ldr r3, [r0, #4]\n vmov lr, s5\n"
-+    "ldr   r4,  [r1, #0]\n"
-+    "ldr   r5,  [r1, #16]\n"
-+    "smlad r6,  r2, r4, r9\n"
-+    "smlad r10, r3, r4, lr\n"
-+    "ldr   r4,  [r1, #32]\n"
-+    "smlad r7,  r2, r5, r9\n"
-+    "smlad r11, r3, r5, lr\n"
-+    "ldr   r5,  [r1, #48]\n"
-+    "smlad r8,  r2, r4, r9\n"
-+    "smlad r12, r3, r4, lr\n"
-+    "ldr   r4,  [r1, #4]\n"
-+    "smlad r9,  r2, r5, r9\n"
-+    "ldr   r2,  [r0, #8]\n"
-+    "smlad lr,  r3, r5, lr\n"
-+    NAM_SMLAD_TAP_4X2_P123
-+    NAM_SMLAD_TAP_4X2_FINISH
-+    "vmov r2, s2\n"
-+    "vmov r3, s3\n"
-+    "add r1, r1, #64\n"
-+    "ldr r4, [r2, #\\off]\n"
-+    "ssat r6, #16, r6, asr #13\n ssat r10, #16, r10, asr #13\n"
-+    "pkhbt r5, r6, r10, lsl #16\n"
++    NAM_L1X1_48_QUAD
++    "ssat r6, #16, r6, asr #13\n adds r1, #64\n"
++    "ssat r10, #16, r10, asr #13\n ldr r4, [r2, #\\off]\n"
 +    "ssat r7, #16, r7, asr #13\n"
-+    "qadd16 r5, r4, r5\n ldr r4, [r2, #\\off+16]\n"
-+    "ssat r11, #16, r11, asr #13\n str r5, [r3, #\\off]\n"
-+    "pkhbt r5, r7, r11, lsl #16\n"
-+    "ssat r8, #16, r8, asr #13\n"
-+    "qadd16 r5, r4, r5\n ldr r4, [r2, #\\off+32]\n"
-+    "ssat r12, #16, r12, asr #13\n str r5, [r3, #\\off+16]\n"
-+    "pkhbt r5, r8, r12, lsl #16\n"
-+    "ssat r9, #16, r9, asr #13\n"
-+    "qadd16 r5, r4, r5\n ldr r4, [r2, #\\off+48]\n"
-+    "ssat lr, #16, lr, asr #13\n str r5, [r3, #\\off+32]\n"
-+    "pkhbt r5, r9, lr, lsl #16\n"
-+    "qadd16 r5, r4, r5\n str r5, [r3, #\\off+48]\n"
++    "pkhbt r6, r6, r10, lsl #16\n ldr r5, [r2, #\\off+16]\n"
++    "ssat r11, #16, r11, asr #13\n"
++    "qadd16 r6, r4, r6\n"
++    "ssat r8, #16, r8, asr #13\n str r6, [r3, #\\off]\n"
++    "pkhbt r7, r7, r11, lsl #16\n ldr r4, [r2, #\\off+32]\n"
++    "ssat r12, #16, r12, asr #13\n"
++    "qadd16 r7, r5, r7\n"
++    "ssat r9, #16, r9, asr #13\n str r7, [r3, #\\off+16]\n"
++    "pkhbt r8, r8, r12, lsl #16\n ldr r5, [r2, #\\off+48]\n"
++    "ssat lr, #16, lr, asr #13\n"
++    "qadd16 r8, r4, r8\n"
++    "pkhbt r9, r9, lr, lsl #16\n str r8, [r3, #\\off+32]\n"
++    "qadd16 r9, r5, r9\n str r9, [r3, #\\off+48]\n"
 +    ".endr\n"
-+
-+    "add r2, r2, #4\n vmov s2, r2\n"
-+    "add r3, r3, #4\n vmov s3, r3\n"
-+    "vmov r3, s10\n add r0, r0, #32\n"
-+    "cmp r0, r3\n bne.w 2b\n"
-+    "pop {r4-r11, pc}\n"
++    NAM_L1X1_48_END
 +  );
 +}
++
++// Shift the signed high half of the packed input directly by 16+1.
++// Saturate only after adding the residual, unlike the QADD16 path.
++#define NAM_L1X1_P1_FRAME(lo, hi, offset) \
++  "ldr r4, [r2, #\\off+" #offset "]\n" \
++  "asr " #lo ", " #lo ", #13\n asr " #hi ", " #hi ", #13\n" \
++  "sxth r5, r4\n" \
++  "add " #hi ", " #hi ", r4, asr #17\n" \
++  "add " #lo ", " #lo ", r5, asr #1\n" \
++  "ssat " #hi ", #16, " #hi "\n ssat " #lo ", #16, " #lo "\n" \
++  "pkhbt r5, " #lo ", " #hi ", lsl #16\n" \
++  "str r5, [r3, #\\off+" #offset "]\n"
++
++__attribute__((section(".itcmram_text"), noinline, naked))
++void l1x1_layer_shift_p1_c13_48(const L1x1LayerArgs* args)
++{
++  asm volatile(
++    NAM_L1X1_48_BEGIN
++    // Two 24-frame halves save about 2 KiB of ITCM over full unrolling.
++    "add r4, r1, #768\n vmov s11, r4\n"
++    "1:\n"
++    ".irp off,0,64,128,192,256,320\n"
++    NAM_L1X1_48_QUAD
++    "adds r1, #64\n"
++    NAM_L1X1_P1_FRAME(r6, r10, 0)
++    NAM_L1X1_P1_FRAME(r7, r11, 16)
++    NAM_L1X1_P1_FRAME(r8, r12, 32)
++    NAM_L1X1_P1_FRAME(r9, lr, 48)
++    ".endr\n"
++    "vmov r4, s11\n"
++    "add r2, #384\n add r3, #384\n vmov d1, r2, r3\n"
++    "cmp r1, r4\n bne.w 1b\n"
++    "sub r2, #768\n sub r3, #768\n"
++    NAM_L1X1_48_END
++  );
++}
++
++#undef NAM_L1X1_P1_FRAME
++#undef NAM_L1X1_48_QUAD
++#undef NAM_L1X1_48_BEGIN
++#undef NAM_L1X1_48_END
 +
 +// Merged 4-op 4x2 layer1x1 + QADD16 residual with constant shift=13 (zero stack spills!).
 +// Keeps r0=w_base permanent across all quads, checks z_q_ptr==z_q_end (no quad_rem),
@@ -3394,6 +3429,7 @@ index 33af67a..58ba5f4 100644
 +#undef NAM_SMLAD_TAP_4X2_P123
 +#undef NAM_SMLAD_TAP_4X2_CORE
 +#undef NAM_SMLAD_TAP_4X2_L1X1_INIT_AND_CORE
++#undef NAM_L1X1_MAC_4X2
 +#undef NAM_SMLAD_TAP_4X2_FINISH
 +#undef NAM_K6_LOAD_REL_TAPS
 +#undef NAM_SMLAD_TAP_4X2_TRANS_K6
@@ -3792,6 +3828,51 @@ index 33af67a..58ba5f4 100644
 +      taps[k] = L.history + pos * kWordsPerFrame;
 +    }
 +  }
++  // Use the same dispatch for live audio and substage timing. quad_bytes
++  // covers only complete four-frame tiles, with any scalar tail handled later.
++  static inline void _run_l1x1(const QLayer& L, const uint32_t* z_buf, const uint32_t* lin_in_base,
++                              uint32_t* lin_out_base, int32_t quad_bytes)
++  {
++    if (__builtin_expect(L.res_rshift == 0 && L.all_l1x1_c13, 1))
++    {
++      const L1x1LayerArgs args{L.l1x1_w.data(), z_buf, lin_in_base, lin_out_base, L.l1x1_b.data(), quad_bytes};
++      return run_l1x1_qadd16(args);
++    }
++#if NAM_A2_USE_ARM_ASM
++    if (L.res_rshift == 1 && L.all_l1x1_c13 && quad_bytes == 48 * 16)
++    {
++      const L1x1LayerArgs args{L.l1x1_w.data(), z_buf, lin_in_base, lin_out_base, L.l1x1_b.data(), quad_bytes};
++      return l1x1_layer_shift_p1_c13_48(&args);
++    }
++#endif
++    L1x1OpArgs largs;
++    largs.z_q = z_buf;
++    largs.res_rshift = L.res_rshift;
++    largs.num_quads = quad_bytes >> 6;
++    const bool fast_qadd = (L.res_rshift == 0);
++    const bool fast_p1 = (L.res_rshift == 1);
++    for (int op = 0; op < 4; ++op)
++    {
++      const int o0 = op * 2, o1 = o0 + 1;
++      largs.w = L.l1x1_w.data() + op * 8;
++      largs.lin_in = lin_in_base + op;
++      largs.lin_out = lin_out_base + op;
++      largs.lb0 = L.l1x1_b[o0]; largs.lb1 = L.l1x1_b[o1];
++      largs.rs0 = L.l1x1_rshift[o0]; largs.rs1 = L.l1x1_rshift[o1];
++      if (fast_qadd)
++      {
++        if (__builtin_expect(largs.rs0 == 13 && largs.rs1 == 13, 1))
++          l1x1_op_fused_qadd16_c13(&largs);
++        else
++          l1x1_op_fused_qadd16_var(&largs);
++      }
++      else if (fast_p1 && largs.rs0 == 13 && largs.rs1 == 13)
++        l1x1_op_fused_shift_p1_c13(&largs);
++      else
++        l1x1_op_fused_shift(&largs);
++    }
++  }
++
 +  NAM_A2_ITCM void _head_forward(float* output, int num_frames);
 +  __attribute__((noinline)) void _layer_forward_tail(QLayer& L, const uint32_t* const* tap_base_ptrs, int K,
 +                                                     const int16_t* xq, const uint32_t* lin_in_base,
@@ -4572,46 +4653,7 @@ index 33af67a..58ba5f4 100644
 +
 +    if constexpr (!IsLast)
 +    {
-+      if (__builtin_expect(L.res_rshift == 0 && L.all_l1x1_c13, 1))
-+      {
-+        L1x1LayerArgs llargs;
-+        llargs.w = L.l1x1_w.data();
-+        llargs.z_q = z_buf;
-+        llargs.lin_in = lin_in_base;
-+        llargs.lin_out = lin_out_base;
-+        llargs.lb = L.l1x1_b.data();
-+        llargs.quad_bytes = quad_bytes;
-+        run_l1x1_qadd16(llargs);
-+      }
-+      else
-+      {
-+        L1x1OpArgs largs;
-+        largs.z_q = z_buf;
-+        largs.res_rshift = L.res_rshift;
-+        largs.num_quads = num_quads;
-+        const bool fast_qadd = (L.res_rshift == 0);
-+        const bool fast_p1 = (L.res_rshift == 1);
-+        for (int op = 0; op < 4; ++op)
-+        {
-+          const int o0 = op * 2, o1 = o0 + 1;
-+          largs.w = L.l1x1_w.data() + op * 8;
-+          largs.lin_in = lin_in_base + op;
-+          largs.lin_out = lin_out_base + op;
-+          largs.lb0 = L.l1x1_b[o0]; largs.lb1 = L.l1x1_b[o1];
-+          largs.rs0 = L.l1x1_rshift[o0]; largs.rs1 = L.l1x1_rshift[o1];
-+          if (fast_qadd)
-+          {
-+            if (__builtin_expect(largs.rs0 == 13 && largs.rs1 == 13, 1))
-+              l1x1_op_fused_qadd16_c13(&largs);
-+            else
-+              l1x1_op_fused_qadd16_var(&largs);
-+          }
-+          else if (fast_p1 && largs.rs0 == 13 && largs.rs1 == 13)
-+            l1x1_op_fused_shift_p1_c13(&largs);
-+          else
-+            l1x1_op_fused_shift(&largs);
-+        }
-+      }
++      _run_l1x1(L, z_buf, lin_in_base, lin_out_base, quad_bytes);
 +    }
 +  }
 +
@@ -4983,36 +5025,7 @@ index 33af67a..58ba5f4 100644
 +      const uint32_t* const lin_in_base = tap_base_ptrs[K - 1];
 +      uint32_t* const lin_out_base = next_L.history + static_cast<size_t>(next_L.write_pos) * kWordsPerFrame;
 +      const uint32_t tl0 = DWT->CYCCNT;
-+      if (L.res_rshift == 0 && L.all_l1x1_c13)
-+      {
-+        L1x1LayerArgs llargs{L.l1x1_w.data(), z_buf, lin_in_base, lin_out_base, L.l1x1_b.data(), quad_bytes};
-+        run_l1x1_qadd16(llargs);
-+      }
-+      else
-+      {
-+        L1x1OpArgs largs;
-+        largs.z_q = z_buf;
-+        largs.res_rshift = L.res_rshift;
-+        largs.num_quads = num_quads;
-+        for (int op = 0; op < 4; ++op)
-+        {
-+          const int o0 = op * 2, o1 = o0 + 1;
-+          largs.w = L.l1x1_w.data() + op * 8;
-+          largs.lin_in = lin_in_base + op;
-+          largs.lin_out = lin_out_base + op;
-+          largs.lb0 = L.l1x1_b[o0]; largs.lb1 = L.l1x1_b[o1];
-+          largs.rs0 = L.l1x1_rshift[o0]; largs.rs1 = L.l1x1_rshift[o1];
-+          if (L.res_rshift == 0)
-+          {
-+            if (largs.rs0 == 13 && largs.rs1 == 13) l1x1_op_fused_qadd16_c13(&largs);
-+            else l1x1_op_fused_qadd16_var(&largs);
-+          }
-+          else if (L.res_rshift == 1 && largs.rs0 == 13 && largs.rs1 == 13)
-+            l1x1_op_fused_shift_p1_c13(&largs);
-+          else
-+            l1x1_op_fused_shift(&largs);
-+        }
-+      }
++      _run_l1x1(L, z_buf, lin_in_base, lin_out_base, quad_bytes);
 +      const uint32_t l1_cycles = DWT->CYCCNT - tl0;
 +      c_l1 += l1_cycles;
 +      if (L.all_l1x1_c13 && L.res_rshift == 0) c_unrolled += l1_cycles;
@@ -5058,7 +5071,7 @@ index 33af67a..58ba5f4 100644
 
  // -----------------------------------------------------------------------------
  // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
-@@ -814,11 +4513,7 @@ struct A2FastConfig : public ModelConfig
+@@ -814,11 +4526,7 @@ struct A2FastConfig : public ModelConfig
 
    std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
    {
@@ -5071,7 +5084,7 @@ index 33af67a..58ba5f4 100644
    }
  };
 
-@@ -873,23 +4568,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
+@@ -873,23 +4581,18 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
  // -----------------------------------------------------------------------------
  bool is_a2_shape(const nlohmann::json& config, int* channels)
  {
@@ -5095,7 +5108,7 @@ index 33af67a..58ba5f4 100644
    if (config.value("in_channels", 1) != 1)
      return false;
 
-@@ -907,7 +4597,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -907,7 +4610,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (ch != 3 && ch != 8)
      return false;
 
@@ -5103,7 +5116,7 @@ index 33af67a..58ba5f4 100644
    auto ks_it = la.find("kernel_sizes");
    if (ks_it == la.end() || !ks_it->is_array() || ks_it->size() != kNumLayers)
      return false;
-@@ -917,7 +4606,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -917,7 +4619,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5111,7 +5124,7 @@ index 33af67a..58ba5f4 100644
    auto dl_it = la.find("dilations");
    if (dl_it == la.end() || !dl_it->is_array() || dl_it->size() != kNumLayers)
      return false;
-@@ -927,7 +4615,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -927,7 +4628,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5119,7 +5132,7 @@ index 33af67a..58ba5f4 100644
    auto act_it = la.find("activation");
    if (act_it == la.end() || !act_it->is_array() || act_it->size() != kNumLayers)
      return false;
-@@ -939,7 +4626,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -939,7 +4639,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5127,7 +5140,7 @@ index 33af67a..58ba5f4 100644
    auto gm_it = la.find("gating_mode");
    if (gm_it != la.end() && !gm_it->is_null())
    {
-@@ -947,7 +4633,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -947,7 +4646,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5135,7 +5148,7 @@ index 33af67a..58ba5f4 100644
    auto sa_it = la.find("secondary_activation");
    if (sa_it != la.end() && !sa_it->is_null())
    {
-@@ -955,12 +4640,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -955,12 +4653,10 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5148,7 +5161,7 @@ index 33af67a..58ba5f4 100644
    auto l1x1_it = la.find("layer1x1");
    if (l1x1_it == la.end() || !l1x1_it->is_object())
      return false;
-@@ -969,7 +4652,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -969,7 +4665,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (l1x1_it->value("groups", 1) != 1)
      return false;
 
@@ -5156,7 +5169,7 @@ index 33af67a..58ba5f4 100644
    auto lah_it = la.find("head");
    if (lah_it == la.end() || !lah_it->is_object())
      return false;
-@@ -980,7 +4662,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -980,7 +4675,6 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
    if (!lah_it->value("bias", false))
      return false;
 
@@ -5164,7 +5177,7 @@ index 33af67a..58ba5f4 100644
    for (const char* key : {"conv_pre_film", "conv_post_film", "input_mixin_pre_film", "input_mixin_post_film",
                            "activation_pre_film", "activation_post_film", "layer1x1_post_film", "head1x1_post_film"})
    {
-@@ -988,13 +4669,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
+@@ -988,13 +4682,11 @@ bool is_a2_shape(const nlohmann::json& config, int* channels)
        return false;
    }
 
@@ -5178,7 +5191,7 @@ index 33af67a..58ba5f4 100644
    auto slim_it = la.find("slimmable");
    if (slim_it != la.end() && !slim_it->is_null())
      return false;
-@@ -1010,11 +4689,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
+@@ -1010,11 +4702,68 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
    int ch = 0;
    if (!is_a2_shape(config, &ch))
      throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");

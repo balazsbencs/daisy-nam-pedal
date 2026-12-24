@@ -75,9 +75,15 @@ For STM32H750 Cortex-M7 realtime performance:
   storage. The linker leaves 28 KiB of DTCM for the stack.
 - The eight-channel path uses packed int16 SMLAD operations. Layers with
   compatible scales can combine head contributions with SHADD16. This changes
-  rounding relative to independent shifts. The 48-frame 1×1 fast path handles
-  shift-13 weights and unshifted residuals. Other shifts and block sizes retain
-  their fallback paths. K6 has specialised head shifts of 3, 4 and 5.
+  rounding relative to independent shifts. K6 has specialised head shifts
+  of 3, 4 and 5.
+- The 48-frame 1×1 kernels handle all four output pairs in one call when
+  every channel uses a 13-bit output shift. The unshifted path saturates
+  the delta before QADD16. The one-bit residual path adds the signed,
+  halved input to the full shifted delta and saturates only the sum.
+  It runs two 24-frame halves to limit ITCM use. Other residual shifts,
+  mixed channel scales and shorter blocks keep their existing paths.
+  Live processing and the boot profiler share the same dispatch.
 - All eight K6 kernels use the same four-frame, two-output inner loop.
   The default uses single loads with fixed weight offsets. On a 480 MHz
   Daisy Seed, the 48-frame boot test took 12,438 cycles with the original

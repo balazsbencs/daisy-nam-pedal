@@ -61,16 +61,23 @@ def check_residual(cpu):
     cpu.put(Z, z)
     cpu.put(INPUT, signal)
     cpu.put(BIAS, bias, "i")
-    expected = []
-    for frame in range(48):
-        for out in range(8):
-            acc = bias[out]
-            for ch in range(8):
-                idx = 16*(out//2) + 4*(ch//2) + 2*(out%2) + ch%2
-                acc += z[8*frame + ch] * weights[idx]
-            expected.append(sat(signal[8*frame + out] + sat(acc >> 13)))
-    cpu.run("l1x1_layer_qadd16_c13_48", WEIGHTS, Z, INPUT, OUTPUT, BIAS, 768)
-    cpu.check(OUTPUT, expected)
+    # Shifted residuals saturate only after the sum. In the unshifted
+    # path the dot product is saturated first, then QADD16 saturates again.
+    for shift, kernel in enumerate(("l1x1_layer_qadd16_c13_48", "l1x1_layer_shift_p1_c13_48")):
+        guard = samples(32)
+        cpu.put(OUTPUT, samples(384) + guard)
+        expected = []
+        for frame in range(48):
+            for out in range(8):
+                acc = bias[out]
+                for ch in range(8):
+                    idx = 16*(out//2) + 4*(ch//2) + 2*(out%2) + ch%2
+                    acc += z[8*frame + ch] * weights[idx]
+                delta = acc >> 13
+                residual = signal[8*frame + out] >> shift
+                expected.append(sat(residual + (delta if shift else sat(delta))))
+        cpu.run(kernel, WEIGHTS, Z, INPUT, OUTPUT, BIAS, 768)
+        cpu.check(OUTPUT, expected + guard)
 
 
 def check_conv(cpu, taps, dilation, mode, shift, name, frames=48, wrap=False):
